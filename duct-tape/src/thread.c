@@ -839,7 +839,7 @@ void dtape_thread_dying(dtape_thread_t* thread) {
 	// a thread that has not parked yet sees this and doesn't (see dtape_thread_wait_while_user_suspended());
 	// one that has is resumed by the caller
 	libsimple_lock_lock(&thread->suspension_gate);
-	thread->suspension_dying = true;
+	__atomic_store_n(&thread->suspension_dying, true, __ATOMIC_RELEASE);
 	thread_lock(&thread->xnu_thread);
 	// see dtape_thread_sigexc_enter()
 	dtape_thread_cancel_wait_timer_locked(&thread->xnu_thread);
@@ -860,6 +860,12 @@ void dtape_thread_dying(dtape_thread_t* thread) {
 		thread->off_task_list = true;
 	}
 	task_unlock(thread->xnu_thread.task);
+
+	// x86Sim (GitHub x86sim/x86sim#231): wake whoever waits in thread_wait() for this thread to park: it never will.
+	// Taking the mutex orders this after a waiter's check of the flag (it holds the mutex until it waits).
+	dtape_mutex_lock(&thread->suspension_mutex);
+	dtape_mutex_unlock(&thread->suspension_mutex);
+	dtape_condvar_signal(&thread->suspension_condvar, SIZE_MAX);
 };
 
 thread_t current_thread(void) {
@@ -2305,8 +2311,12 @@ void thread_wait(thread_t xthread, boolean_t until_not_runnable) {
 	// like XNU's, this returns once the thread no longer runs user code: once it waits suspended, or while it waits
 	// for its exception to be handled. the latter matters for exception handlers that suspend the faulting thread
 	// before they reply; the thread can't take the suspension signal before it has the reply.
+	// x86Sim (GitHub x86sim/x86sim#231): or once it is dying, as XNU's returns for a terminated thread. A thread
+	// suspended while it exits never parks: it blocks every signal before it checks out (mldr's
+	// __darling_thread_terminate), so the suspension signal is never handled, and thread_suspend() waited for ever
+	// (a stop-the-world GC hung on a short-lived thread).
 	dtape_mutex_lock(&thread->suspension_mutex);
-	while (!thread->waiting_suspended && !thread->processing_signal) {
+	while (!thread->waiting_suspended && !thread->processing_signal && !__atomic_load_n(&thread->suspension_dying, __ATOMIC_ACQUIRE)) {
 		dtape_condvar_wait(&thread->suspension_condvar, &thread->suspension_mutex);
 	}
 	dtape_mutex_unlock(&thread->suspension_mutex);
@@ -2910,6 +2920,14 @@ thread_suspend(thread_t thread)
 
 	if (thread != current_thread() && result == KERN_SUCCESS) {
 		thread_wait(thread, FALSE);
+#ifdef __DARLING__
+		// x86Sim (GitHub x86sim/x86sim#231): it died instead of stopping (see thread_wait()). XNU's answer for a thread
+		// that is no longer active: a collector then skips it (and finds it gone from task_threads()), where a
+		// success sent it on to thread_get_state() of a dead thread.
+		if (__atomic_load_n(&dtape_thread_for_xnu_thread(thread)->suspension_dying, __ATOMIC_ACQUIRE)) {
+			result = KERN_TERMINATED;
+		}
+#endif
 	}
 
 	return result;

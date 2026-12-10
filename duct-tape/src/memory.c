@@ -1267,7 +1267,7 @@ static bool x86sim_zero_page(const uint8_t* p, size_t len) {
 	}
 	return true;
 };
-static kern_return_t x86sim_fill_memfd(vm_map_t map, uintptr_t start, int fd, size_t size) {
+static kern_return_t x86sim_fill_memfd(vm_map_t map, uintptr_t start, int fd, uint64_t fd_offset, size_t size) {
 	enum { chunk = 256 << 10, page = 4096 };
 	uint8_t* buf = malloc(chunk);
 	if (!buf) {
@@ -1293,7 +1293,7 @@ static kern_return_t x86sim_fill_memfd(vm_map_t map, uintptr_t start, int fd, si
 				j += l2;
 			}
 			while (i < j) {
-				long r = pwrite(fd, buf + i, j - i, (off_t)(done + i));
+				long r = pwrite(fd, buf + i, j - i, (off_t)(fd_offset + done + i));
 				if (r <= 0) {
 					kr = KERN_RESOURCE_SHORTAGE;
 					break;
@@ -1304,6 +1304,69 @@ static kern_return_t x86sim_fill_memfd(vm_map_t map, uintptr_t start, int fd, si
 	}
 	free(buf);
 	return kr;
+};
+
+// x86Sim: a range made of several host mappings. A guest page is 16K and a host page 4K, so the 16K unit a guest asks
+// for can hold the end of one mapping and the start of another: dyld_sim maps images at 4K-aligned addresses in the
+// host range, next to the process's own memory. The whole unit used to be copied into the memfd and mapped over the
+// range with the protection of its first page, so the 4K pages of the next image were replaced too: a launching
+// app's libsimshim header turned r-- (no longer executable), and an accessibility bundle that dyld_sim was mapping at
+// that moment lost its header (unreadable, or the pages from before the map): #231's faults in dyld_sim's loader scan.
+// On XNU each page of the range belongs to a single object, and making a memory entry never changes the mappings of
+// any other. Here, each piece is copied into the memfd at its offset (holes stay zero); only private anonymous pieces
+// (the process's own memory, which the entry is meant to share) are mapped over by the memfd, each with its own
+// protection. Mappings of files and of other memfds keep their pages, and the entry holds a copy of them.
+// *out_remapped says whether any piece now maps the memfd.
+static kern_return_t x86sim_share_pieces(vm_map_t map, uintptr_t start, size_t size, int memfd, bool snapshot, bool* out_remapped) {
+	void* ctx = map->dtape_task->context;
+	uintptr_t end = start + size;
+	uintptr_t at = start;
+	*out_remapped = false;
+	while (at < end) {
+		dtape_memory_region_info_t ri;
+		if (!dtape_hooks->task_get_memory_region_info(ctx, at, &ri) || ri.start_address > at) {
+			uintptr_t next = dtape_hooks->task_get_next_region(ctx, at);   // a hole: its pages stay zero in the memfd
+			if (next <= at || next >= end) {
+				break;
+			}
+			at = next;
+			continue;
+		}
+		uintptr_t piece_end = ri.start_address + (ri.page_count << map->dtape_page_shift);
+		if (piece_end <= at) {
+			return KERN_FAILURE;
+		}
+		if (piece_end > end) {
+			piece_end = end;
+		}
+		if (!(ri.protection & dtape_memory_protection_read)) {
+			at = piece_end;   // a guard (PROT_NONE): nothing to copy, and it stays as it is
+			continue;
+		}
+		kern_return_t kr = x86sim_fill_memfd(map, at, memfd, at - start, piece_end - at);
+		if (kr != KERN_SUCCESS) {
+			return kr;
+		}
+		X86SIM_MSTAT(16);
+		if (!snapshot && !ri.shared && ri.inode == 0) {
+			// still the same mapping after the copy (another thread may have mapped something over it meanwhile)
+			dtape_memory_region_info_t now;
+			if (dtape_hooks->task_get_memory_region_info(ctx, at, &now) && now.start_address == ri.start_address &&
+				now.page_count == ri.page_count && !now.shared && now.inode == 0 && now.protection == ri.protection) {
+				int prot = 0;
+				if (ri.protection & dtape_memory_protection_read) prot |= PROT_READ;
+				if (ri.protection & dtape_memory_protection_write) prot |= PROT_WRITE;
+				if (ri.protection & dtape_memory_protection_execute) prot |= PROT_EXEC;
+				if (dtape_hooks->task_map_file(ctx, memfd, dtape_byte_count_to_page_count_round_up(piece_end - at), prot, at,
+						(at - start) >> map->dtape_page_shift, dtape_memory_flag_fixed | dtape_memory_flag_overwrite) != at) {
+					return KERN_FAILURE;
+				}
+				*out_remapped = true;
+			}
+		}
+		at = piece_end;
+	}
+	return KERN_SUCCESS;
 };
 
 static kern_return_t dtape_share_region(vm_map_t map, uintptr_t start, size_t size, dtape_map_shared_descriptor_t** out_descriptor, uint64_t* out_byte_offset, vm_prot_t* out_prot) {
@@ -1429,8 +1492,26 @@ static kern_return_t dtape_share_region(vm_map_t map, uintptr_t start, size_t si
 		return KERN_RESOURCE_SHORTAGE;
 	}
 
+	if (region_end < start + size) {
+		// several mappings (see x86sim_share_pieces). No entry is recorded for the range: it would describe the other
+		// mappings' pages too, which stay theirs. A later entry of the same range finds the remapped pieces through
+		// their memfd (the MAP_SHARED path above) and copies the rest again.
+		bool remapped = false;
+		// (a file at `start` asks for a snapshot of that file's pages only: x86sim_share_pieces never maps over them)
+		kern_return_t kr = x86sim_share_pieces(map, start, size, memfd, snapshot && !region_info.shared, &remapped);
+		X86SIM_MSTAT(remapped ? 5 : 6);
+		x86sim_rpcstat_add(411, size >> 10);
+		if (kr != KERN_SUCCESS) {
+			dtape_map_shared_descriptor_release(descriptor);
+			return kr;
+		}
+		*out_descriptor = descriptor;
+		*out_byte_offset = 0;
+		return KERN_SUCCESS;
+	}
+
 	// same race as in mach_vm_remap_external_shared: writes between the copy and the remap are lost
-	kern_return_t kr = x86sim_fill_memfd(map, start, memfd, size);
+	kern_return_t kr = x86sim_fill_memfd(map, start, memfd, 0, size);
 	X86SIM_MSTAT(snapshot ? 6 : 5);
 	x86sim_rpcstat_add(411, size >> 10);
 	if (kr == KERN_SUCCESS && snapshot) {

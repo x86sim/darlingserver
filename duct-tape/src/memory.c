@@ -266,7 +266,13 @@ static void dtape_map_insert_shared_entry_locked(dtape_map_t* map, dtape_map_sha
 	if (shared_entry->size > map->max_entry_size) {
 		map->max_entry_size = shared_entry->size;
 	}
-	RB_INSERT(dtape_map_shared_entry_head, &map->shared_entries, shared_entry);
+	dtape_map_shared_entry_t* replaced = RB_INSERT(dtape_map_shared_entry_head, &map->shared_entries, shared_entry);
+	if (replaced) {
+		// the task mapped the new entry's object over the one that was mapped at this address
+		RB_REMOVE(dtape_map_shared_entry_head, &map->shared_entries, replaced);
+		dtape_map_shared_entry_destroy(replaced);
+		RB_INSERT(dtape_map_shared_entry_head, &map->shared_entries, shared_entry);
+	}
 };
 
 // x86Sim: the first entry that may overlap a range starting at `address` (no entry starting before
@@ -631,6 +637,13 @@ kern_return_t vm_map_copyin_common(vm_map_t src_map, vm_map_address_t src_addr, 
 	// this code has been adapted from vm_map_copyin_kernel_buffer() in osfmk/vm/vm_map.c
 
 	kern_return_t kr;
+
+	// a size that wraps the allocation below (sizeof + len), or a range that wraps the address space: the size comes from
+	// the caller (mach_vm_read_overwrite and mach_vm_read_list take 64-bit ones), and the copy into a wrapped allocation
+	// would overrun it
+	if (len > SIZE_MAX - sizeof(struct vm_map_copy) || src_addr + len < src_addr) {
+		return KERN_INVALID_ARGUMENT;
+	}
 
 	// x86Sim: a large copy from a task (lsd sends its 8 MB LaunchServices store to every client this way) goes into a
 	// frozen memfd, deduplicated by contents, that the receiver maps MAP_PRIVATE (copy-on-write): receivers share pages.
@@ -1898,8 +1911,10 @@ kern_return_t mach_vm_protect(vm_map_t map, mach_vm_offset_t start, mach_vm_size
 
 	int prot = 0;
 
-	uintptr_t end_memaddr = mach_vm_round_page(start + size);
-	uintptr_t start_memaddr = mach_vm_trunc_page(start);
+	// the task's pages are the host's (the map's page size), which on arm64 can be smaller than XNU's (PAGE_SIZE):
+	// rounding to XNU's would change the protection of the task's neighbouring pages as well
+	uintptr_t end_memaddr = vm_map_round_page(start + size, VM_MAP_PAGE_MASK(map));
+	uintptr_t start_memaddr = vm_map_trunc_page(start, VM_MAP_PAGE_MASK(map));
 	size_t protect_size = end_memaddr - start_memaddr;
 
 	if (new_protection & VM_PROT_READ) {
@@ -2213,8 +2228,10 @@ static void x86sim_replace_target_entry(vm_map_t target_map, uintptr_t addr, siz
 };
 
 static kern_return_t mach_vm_remap_external_shared_pieces(vm_map_t target_map, mach_vm_offset_t* address, mach_vm_size_t size, int flags, vm_map_t src_map, mach_vm_offset_t memory_address, vm_prot_t* cur_protection, vm_prot_t* max_protection) {
-	uintptr_t end_memaddr = mach_vm_round_page(memory_address + size);
-	uintptr_t start_memaddr = mach_vm_trunc_page(memory_address);
+	// the task's pages are the host's (the map's page size), which on arm64 can be smaller than XNU's (PAGE_SIZE):
+	// rounding to XNU's would share, and replace, the task's neighbouring pages as well
+	uintptr_t end_memaddr = vm_map_round_page(memory_address + size, VM_MAP_PAGE_MASK(src_map));
+	uintptr_t start_memaddr = vm_map_trunc_page(memory_address, VM_MAP_PAGE_MASK(src_map));
 	size_t map_size = end_memaddr - start_memaddr;
 	uintptr_t base = 0;
 	vm_prot_t all_prot = VM_PROT_ALL;
@@ -2254,7 +2271,7 @@ static kern_return_t mach_vm_remap_external_shared_pieces(vm_map_t target_map, m
 			pages = dtape_byte_count_to_page_count_round_up(map_size);
 			if (!(flags & VM_FLAGS_ANYWHERE)) {
 				memflags |= dtape_memory_flag_fixed;
-				hint = mach_vm_trunc_page(*address);
+				hint = vm_map_trunc_page(*address, VM_MAP_PAGE_MASK(target_map));
 			}
 			if (flags & VM_FLAGS_OVERWRITE) {
 				memflags |= dtape_memory_flag_overwrite;
@@ -2293,8 +2310,10 @@ static kern_return_t mach_vm_remap_external_shared_pieces(vm_map_t target_map, m
 };
 
 static kern_return_t mach_vm_remap_external_shared(vm_map_t target_map, mach_vm_offset_t* address, mach_vm_size_t size, mach_vm_offset_t mask, int flags, vm_map_t src_map, mach_vm_offset_t memory_address, vm_prot_t* cur_protection, vm_prot_t* max_protection, vm_inherit_t inheritance) {
-	uintptr_t end_memaddr = mach_vm_round_page(memory_address + size);
-	uintptr_t start_memaddr = mach_vm_trunc_page(memory_address);
+	// the task's pages are the host's (the map's page size), which on arm64 can be smaller than XNU's (PAGE_SIZE):
+	// rounding to XNU's would share, and replace, the task's neighbouring pages as well
+	uintptr_t end_memaddr = vm_map_round_page(memory_address + size, VM_MAP_PAGE_MASK(src_map));
+	uintptr_t start_memaddr = vm_map_trunc_page(memory_address, VM_MAP_PAGE_MASK(src_map));
 	size_t map_size = end_memaddr - start_memaddr;
 	dtape_map_shared_descriptor_t* descriptor = NULL;
 	uint64_t byte_offset = 0;
@@ -2324,7 +2343,7 @@ static kern_return_t mach_vm_remap_external_shared(vm_map_t target_map, mach_vm_
 	uintptr_t hint = 0;
 	if (!(flags & VM_FLAGS_ANYWHERE)) {
 		memflags |= dtape_memory_flag_fixed;
-		hint = mach_vm_trunc_page(*address);
+		hint = vm_map_trunc_page(*address, VM_MAP_PAGE_MASK(target_map));
 	}
 	if (flags & VM_FLAGS_OVERWRITE) {
 		memflags |= dtape_memory_flag_overwrite;

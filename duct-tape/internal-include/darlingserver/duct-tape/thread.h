@@ -22,16 +22,39 @@ struct dtape_opaque_ksyn_waitq_element {
 	char opaque[64];
 };
 
+// The Mach ARM64 thread and NEON state layouts are guest ABI, even on an
+// x86-64 server. The XNU ARM state headers depend on the build architecture.
+#if __aarch64__
+typedef arm_thread_state64_t dtape_arm64_thread_state_t;
+typedef arm_neon_state64_t dtape_arm64_float_state_t;
+#else
+typedef struct dtape_arm64_thread_state {
+	uint64_t x[29];
+	uint64_t fp, lr, sp, pc;
+	uint32_t cpsr, flags;
+} dtape_arm64_thread_state_t;
+
+typedef struct dtape_arm64_float_state {
+	_Alignas(16) uint64_t q[32][2];
+	uint32_t fpsr, fpcr;
+} dtape_arm64_float_state_t;
+#endif
+
 typedef struct dtape_thread_user_state {
 	LIST_ENTRY(dtape_thread_user_state) link;
 
-#if __x86_64__
-	x86_thread_state_t thread_state;
-	x86_float_state_t float_state;
-#elif __aarch64__
-	arm_unified_thread_state_t thread_state;
-	arm_neon_state64_t float_state;
+	union {
+#if __x86_64__ || __i386__
+		struct {
+			x86_thread_state_t thread_state;
+			x86_float_state_t float_state;
+		};
 #endif
+		struct {
+			dtape_arm64_thread_state_t arm_thread_state;
+			dtape_arm64_float_state_t arm_float_state;
+		};
+	};
 
 	// the exception state of the signal frame, if the guest supplied it
 	bool has_exception_state;
@@ -50,6 +73,7 @@ struct dtape_thread {
 	dtape_thread_user_state_head_t user_states;
 	dtape_thread_user_state_t default_state;
 	bool processing_signal;
+	bool bank_cpu_sample_valid;
 
 	// a mach_msg send to a kernel object that fails only because a server-to-client call it needed was interrupted
 	// is handed back to the sender to be restarted (see ipc_kobject_server()).
@@ -130,6 +154,13 @@ struct dtape_thread {
 	// XNU updates it only for a thread with a PCB debug state. Zeroed for a fresh thread.
 	bool debug_state_set;
 	uint64_t debug_state[8];
+
+#if __aarch64__
+	// ARM_DEBUG_STATE64 as XNU keeps it per thread (bvr/bcr, wvr/wcr, mdscr_el1), after XNU's masking of the
+	// registers; the registers it enables are armed as perf events (thread_set_hw_breakpoints hook). All zero for a
+	// thread that has none armed.
+	arm_debug_state64_t arm_debug_state;
+#endif
 
 	struct thread xnu_thread;
 };

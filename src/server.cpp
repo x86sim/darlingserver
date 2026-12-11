@@ -41,6 +41,7 @@
 #include <sys/stat.h>
 #include <sys/sysmacros.h>
 #include <sys/wait.h>
+#include <signal.h>
 
 #include <darlingserver/logging.hpp>
 #include <darlingserver/code-signing.hpp>
@@ -464,7 +465,12 @@ struct DTapeHooks {
 	};
 
 	static uintptr_t dtape_hook_task_get_next_region(void* task_context, uintptr_t address) {
-		return static_cast<DarlingServer::Process*>(task_context)->getNextRegion(address);
+		// a dead process has no regions; getNextRegion()'s ESRCH must not be thrown through the duct-tape's C code
+		try {
+			return static_cast<DarlingServer::Process*>(task_context)->getNextRegion(address);
+		} catch (...) {
+			return 0;
+		}
 	};
 
 	static bool dtape_hook_task_get_region_residency(void* task_context, uintptr_t start_address, uint64_t* private_pages, uint64_t* shared_pages) {
@@ -749,6 +755,18 @@ static uint64_t monotonicNs() {
 	#define DSERVER_SPIN_US_DEFAULT 20
 #endif
 
+// a monitor's callback that throws (a kqchan socket's short message, an unknown number, a thread that has gone) would
+// leave the main loop and end the server: the monitor is dropped instead
+void DarlingServer::Server::_dropMonitorThatThrew(std::shared_ptr<Monitor> monitor, const char* what) {
+	serverLog.error() << "a monitor's callback threw (" << what << "); the monitor is dropped" << serverLog.endLog;
+	try {
+		removeMonitor(monitor);
+	} catch (const std::exception& e) {
+		// the callback may have closed its descriptor already
+		serverLog.error() << "the monitor could not be removed (" << e.what() << ")" << serverLog.endLog;
+	}
+};
+
 void DarlingServer::Server::start() {
 	{
 		const char* spin = getenv("DSERVER_SPIN_US");
@@ -786,7 +804,8 @@ void DarlingServer::Server::start() {
 				try {
 					call = DarlingServer::Call::callFromMessage(std::move(*msg));
 				} catch (const std::exception& e) {
-					serverLog.warning() << "Dropping message from PID " << senderPid << ": " << e.what() << serverLog.endLog;
+					static uint64_t dropped = 0;
+					serverLog.error() << "Dropping message from PID " << senderPid << " (its client gets no reply): " << e.what() << " (" << ++dropped << " so far)" << serverLog.endLog;
 					continue;
 				}
 				if (call) {
@@ -835,7 +854,25 @@ void DarlingServer::Server::start() {
 
 		// x86Sim: right after a call, look again without sleeping (see _spinNs)
 		const bool spinning = _spinNs && (monotonicNs() - _lastCallNs) < _spinNs;
-		int ret = epoll_wait(_epollFD, events, 16, spinning ? 0 : -1);
+
+		// While the main loop believes the socket is full it waits for an EPOLLOUT edge, which is not promised after
+		// ENOBUFS or ENOMEM, and can be missed when another thread sends the queued replies and the loop is left with
+		// _canWrite false and the eventfd disarmed. A short timer bounds both; it only runs while _canWrite is false.
+		static constexpr int unwritableRetryMs = 10;
+		int sendRetryMs = _outbox.retryTimeoutMs();
+		if (sendRetryMs < 0 && !_canWrite) {
+			sendRetryMs = unwritableRetryMs;
+		}
+
+		int ret = epoll_wait(_epollFD, events, 16, spinning ? 0 : sendRetryMs);
+
+		if (!spinning && sendRetryMs >= 0) {
+			// retry on every wake-up, not only on a timeout: other events can come more often than the retry time
+			_canWrite = true;
+			if (ret == 0) {
+				continue;
+			}
+		}
 
 		if (ret == 0 && spinning) {
 			// about 0.4 us between looks: fewer syscalls, and the core's other hardware thread (often the client that
@@ -919,7 +956,13 @@ void DarlingServer::Server::start() {
 					continue;
 				}
 
-				aliveMonitor->_callback(aliveMonitor, static_cast<Monitor::Event>(event->events & (EPOLLIN | EPOLLOUT | EPOLLERR | EPOLLHUP | EPOLLRDHUP)));
+				try {
+					aliveMonitor->_callback(aliveMonitor, static_cast<Monitor::Event>(event->events & (EPOLLIN | EPOLLOUT | EPOLLERR | EPOLLHUP | EPOLLRDHUP)));
+				} catch (const std::exception& e) {
+					_dropMonitorThatThrew(aliveMonitor, e.what());
+				} catch (...) {
+					_dropMonitorThatThrew(aliveMonitor, "not a std::exception");
+				}
 			}
 		}
 
@@ -970,8 +1013,24 @@ std::string DarlingServer::Server::prefix() const {
 	return _prefix;
 };
 
+// a thread whose work throws (doWork() finding both a pending call and a pending continuation, for one) would end the
+// server, and with it every process: the thread's process is ended instead
+static void workThrew(const std::shared_ptr<DarlingServer::Thread>& thread, const char* what) {
+	auto process = thread->process();
+	serverLog.error() << *thread << ": its work threw (" << what << "); its process is ended" << serverLog.endLog;
+	if (process && process != DarlingServer::Process::kernelProcess()) {
+		kill(process->id(), SIGKILL);
+	}
+};
+
 void DarlingServer::Server::_worker(std::shared_ptr<Thread> thread) {
-	thread->doWork();
+	try {
+		thread->doWork();
+	} catch (const std::exception& e) {
+		workThrew(thread, e.what());
+	} catch (...) {
+		workThrew(thread, "not a std::exception");
+	}
 };
 
 // x86Sim (willi/darlingserver#13): a thread is on the work queue once at most, as XNU's thread_setrun() puts a thread
@@ -1107,6 +1166,22 @@ void DarlingServer::Monitor::disable() {
 	if (epoll_ctl(_server->_epollFD, EPOLL_CTL_MOD, _fd->fd(), &settings) < 0) {
 		throw std::system_error(errno, std::generic_category(), "Failed to modify descriptor in epoll context");
 	}
+};
+
+void DarlingServer::Monitor::setEvents(Event events) {
+	std::unique_lock lock(_lock);
+	uint32_t mask = static_cast<uint32_t>(events) | (_events & (EPOLLET | EPOLLONESHOT));
+	if (mask == _events)
+		return;
+	if (_server) {
+		struct epoll_event settings{};
+		settings.data.ptr = this;
+		settings.events = mask;
+		if (epoll_ctl(_server->_epollFD, EPOLL_CTL_MOD, _fd->fd(), &settings) < 0)
+			throw std::system_error(errno, std::generic_category(), "Failed to modify descriptor in epoll context");
+	}
+	_events = mask;
+	_userEvents = events;
 };
 
 std::shared_ptr<DarlingServer::FD> DarlingServer::Monitor::fd() const {

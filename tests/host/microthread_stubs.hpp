@@ -6,6 +6,7 @@
 #include <condition_variable>
 #include <cstdio>
 #include <cstdlib>
+#include <csignal>
 #include <cstring>
 #include <deque>
 #include <functional>
@@ -17,6 +18,7 @@
 #include <stack>
 #include <stdexcept>
 #include <thread>
+#include <sys/types.h>
 #include <ucontext.h>
 #include <utility>
 
@@ -86,6 +88,11 @@ struct Call {
 	void sendBasicReply(int code) { reply = code; }
 	void markArmingRefused() {}
 };
+// a stand-in process: a thread whose call throws has its process ended, and the host tests have none of their own
+struct Process {
+	pid_t id() const { return 0; }
+	static std::shared_ptr<Process> kernelProcess() { static auto kernel = std::make_shared<Process>(); return kernel; }
+};
 struct Thread: std::enable_shared_from_this<Thread> {
 	enum class DeferralState { NotDeferred, DeferredNotPending, DeferredPending };
 	struct InterruptContext {
@@ -126,6 +133,7 @@ struct Thread: std::enable_shared_from_this<Thread> {
 	void suspend(std::function<void()> continuation = nullptr, libsimple_lock_t* unlock = nullptr);
 	void setupKernelThread(std::function<void()> continuation);
 	void jumpToResume(void*, size_t);
+	std::shared_ptr<Process> process() const { return Process::kernelProcess(); }
 	void makePendingCallActive() { _activeCall = std::move(_pendingCall); }
 	void resume();
 	static void runBlocking(std::function<void()> fn);

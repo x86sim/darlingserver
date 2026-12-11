@@ -47,5 +47,15 @@ static kern_return_t spawn_set_special_port(struct spawn_set_special_port_args* 
 	return task_spawn_set_special_port(args->which, args->name);
 };
 
+int dtape_mach_voucher_extract_attr_recipe(uint32_t voucher_name, uint32_t key, uint64_t recipe, uint64_t recipe_size) {
+	struct mach_voucher_extract_attr_recipe_args args = {
+		.voucher_name = voucher_name,
+		.key = key,
+		.recipe = (mach_voucher_attr_raw_recipe_t)(uintptr_t)recipe,
+		.recipe_size = recipe_size,
+	};
+	return mach_voucher_extract_attr_recipe_trap(&args);
+}
+
 DSERVER_DTAPE_DEFS;
 

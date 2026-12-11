@@ -67,6 +67,7 @@ namespace DarlingServer {
 		void _worker(std::shared_ptr<Thread> thread);
 		// the epoll thread only: whether the listener is watched for room to write
 		void _setListenerWriteInterest(bool interested);
+		void _dropMonitorThatThrew(std::shared_ptr<Monitor> monitor, const char* what);
 
 		friend struct ::DTapeHooks;
 

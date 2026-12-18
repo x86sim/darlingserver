@@ -1783,6 +1783,10 @@ void DarlingServer::Call::InterruptExit::processCall() {
 
 		thread->_interrupts.pop();
 
+		// the interrupt's handler has finished (its InterruptEnter was answered before the client could exit) and has
+		// given back or freed the stacks it held; free whatever is left all the same
+		Thread::_freeInterruptStacks(tmp);
+
 		for (auto& savedReply: tmp.savedReplies) {
 			callLog.debug() << *thread << ": Going to send saved reply" << callLog.endLog;
 			Server::sharedInstance().sendMessage(std::move(savedReply));

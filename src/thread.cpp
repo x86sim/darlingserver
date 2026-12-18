@@ -321,6 +321,11 @@ DarlingServer::Thread::~Thread() noexcept(false) {
 	if (_stack.isValid()) {
 		stackPool.free(_stack);
 	}
+	// a thread that dies inside an interrupt keeps the stacks the interrupt held (its handler's, the interrupted call's)
+	while (!_interrupts.empty()) {
+		_freeInterruptStacks(_interrupts.top());
+		_interrupts.pop();
+	}
 
 	if (!_process) {
 		return;
@@ -621,10 +626,15 @@ void DarlingServer::Thread::microthreadContinuation() {
 		self->_currentContinuation = nullptr;
 	}
 
-	if (self->_handlingInterruptedCall) {
+	// an interrupt's handler that waits for this call (on its own stack, see `_keepInterruptHandlerStackLocked()`)
+	auto handlerStack = self->_keptInterruptHandlerStack();
+	if (self->_handlingInterruptedCall || handlerStack) {
 		self->_didSyscallReturnDuringInterrupt = true;
 #if DSERVER_ASAN
-		__sanitizer_start_switch_fiber(NULL, self->_stack.base, self->_stack.size);
+		if (!handlerStack) {
+			handlerStack = &self->_stack;
+		}
+		__sanitizer_start_switch_fiber(NULL, handlerStack->base, handlerStack->size);
 #endif
 		setcontext(&self->_syscallReturnHereDuringInterrupt);
 	} else {
@@ -701,7 +711,10 @@ void DarlingServer::Thread::doWork() {
 			// we discard the old stack when either:
 			//   * we exit normally (i.e. without suspending); this includes syscall returns.
 			//   * or when we suspend with a continuation callback.
-			stackPool.free(_stack);
+			// except for an interrupt handler's stack: the handler is waiting there for the call it interrupted
+			if (!_keepInterruptHandlerStackLocked()) {
+				stackPool.free(_stack);
+			}
 		}
 
 		//microthreadLog.debug() << _tid << "(" << _nstid << "): microthread returned to top" << microthreadLog.endLog;
@@ -1039,7 +1052,9 @@ void DarlingServer::Thread::syscallReturn(int resultCode) {
 	if (self->_interruptedForSignal) {
 		self->_didSyscallReturnDuringInterrupt = true;
 #if DSERVER_ASAN
-		if (self->_handlingInterruptedCall) {
+		if (auto handlerStack = self->_keptInterruptHandlerStack()) {
+			__sanitizer_start_switch_fiber(nullptr, handlerStack->base, handlerStack->size);
+		} else if (self->_handlingInterruptedCall) {
 			__sanitizer_start_switch_fiber(nullptr, self->_stack.base, self->_stack.size);
 		}
 #endif
@@ -2402,6 +2417,7 @@ void DarlingServer::Thread::_handleInterruptEnterForCurrentThread(bool transpare
 		self->_interruptedForSignal = true;
 
 		interrupt.continuation = std::exchange(self->_interruptedContinuation, nullptr);
+		interrupt.handlerStackBase = self->_stack.base;
 	}
 
 	dtape_thread_sigexc_enter(self->_dtapeThread, transparent);
@@ -2417,7 +2433,7 @@ void DarlingServer::Thread::_handleInterruptEnterForCurrentThread(bool transpare
 			self->_pendingCallOverride = true;
 			self->jumpToResume(interrupt.savedStack.base, interrupt.savedStack.size);
 		}
-	} else if (self->_handlingInterruptedCall) {
+	} else if (self->_handlingInterruptedCall || interrupt.handlerStack.isValid()) {
 #if DSERVER_ASAN
 		const void* dummy;
 		size_t dummy2;
@@ -2433,6 +2449,8 @@ void DarlingServer::Thread::_handleInterruptEnterForCurrentThread(bool transpare
 	{
 		std::unique_lock lock(self->_rwlock);
 
+		self->_takeBackInterruptHandlerStack(interrupt);
+
 		if (interrupt.savedStack.isValid()) {
 			stackPool.free(interrupt.savedStack);
 		}
@@ -2443,4 +2461,54 @@ void DarlingServer::Thread::_handleInterruptEnterForCurrentThread(bool transpare
 	}
 
 	dtape_thread_sigexc_enter2(self->_dtapeThread);
+};
+
+// called by doWork() (with `_rwlock` held) when the current call has suspended with a continuation, or returned, and
+// its stack would be freed. while an interrupt's handler runs the interrupted call on (directly, or through
+// jumpToResume()), the handler's frame is still on the handler's stack, and the call returns to it
+// (`_syscallReturnHereDuringInterrupt`); if the call suspends with a continuation there, that stack must not go back to
+// the pool (another thread would take it, and the call's return would then run on that thread's frames). the
+// interrupt keeps it instead until the handler is back on it. returns whether it did.
+bool DarlingServer::Thread::_keepInterruptHandlerStackLocked() {
+	if (_interrupts.empty() || !_stack.isValid()) {
+		return false;
+	}
+	auto& interrupt = _interrupts.top();
+	if (!interrupt.handlerStackBase || interrupt.handlerStackBase != _stack.base) {
+		return false;
+	}
+	interrupt.handlerStack = std::exchange(_stack, StackPool::Stack());
+	return true;
+};
+
+// the stack an interrupt's handler waits on while the call it interrupted runs on another one (see above), if any
+const DarlingServer::StackPool::Stack* DarlingServer::Thread::_keptInterruptHandlerStack() {
+	std::shared_lock lock(_rwlock);
+	if (_interrupts.empty() || !_interrupts.top().handlerStack.isValid()) {
+		return nullptr;
+	}
+	return &_interrupts.top().handlerStack;
+};
+
+// back on an interrupt handler's stack (with `_rwlock` held): it is the thread's stack again, and the stack the
+// interrupted call last ran on is no longer needed
+void DarlingServer::Thread::_takeBackInterruptHandlerStack(InterruptContext& interrupt) {
+	if (interrupt.handlerStack.isValid()) {
+		if (_stack.isValid()) {
+			stackPool.free(_stack);
+		}
+		_stack = std::exchange(interrupt.handlerStack, StackPool::Stack());
+	}
+	interrupt.handlerStackBase = nullptr;
+};
+
+// frees the stacks an interrupt that is over (or whose thread is gone) still holds
+void DarlingServer::Thread::_freeInterruptStacks(InterruptContext& interrupt) {
+	if (interrupt.handlerStack.isValid()) {
+		stackPool.free(interrupt.handlerStack);
+	}
+	if (interrupt.savedStack.isValid()) {
+		stackPool.free(interrupt.savedStack);
+	}
+	interrupt.handlerStackBase = nullptr;
 };

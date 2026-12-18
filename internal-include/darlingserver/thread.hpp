@@ -188,6 +188,13 @@ namespace DarlingServer {
 			std::function<void()> savedContinuation;
 			std::function<void()> continuation;
 			int signal = 0;
+			// the stack the interrupt's handler runs on (see `_handleInterruptEnterForCurrentThread()`), while the
+			// handler waits for the interrupted call to finish: only to recognize it
+			void* handlerStackBase = nullptr;
+			// that stack, kept here while the interrupted call is suspended with a continuation (which runs on a new
+			// stack): the handler's frame and `_syscallReturnHereDuringInterrupt` are on it, and execution comes
+			// back to it when the call returns. it goes back to `_stack` then (see `_takeBackInterruptHandlerStack()`)
+			StackPool::Stack handlerStack;
 		};
 		std::stack<InterruptContext> _interrupts;
 		std::queue<std::shared_ptr<Call>> _pendingInterrupts;
@@ -230,6 +237,10 @@ namespace DarlingServer {
 		void _scheduleRelease();
 
 		static void _handleInterruptEnterForCurrentThread(bool transparent);
+		bool _keepInterruptHandlerStackLocked();
+		const StackPool::Stack* _keptInterruptHandlerStack();
+		void _takeBackInterruptHandlerStack(InterruptContext& interrupt);
+		static void _freeInterruptStacks(InterruptContext& interrupt);
 
 		static StackPool stackPool;
 

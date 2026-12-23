@@ -43,6 +43,9 @@ namespace DarlingServer {
 		struct sockaddr_un& raw();
 		const struct sockaddr_un& raw() const;
 
+		// an all-zero `sun_path`: sending to it fails, so the send path drops the address (see `MessageQueue::sendMany`)
+		bool isEmpty() const;
+
 		size_t rawSize() const;
 		void setRawSize(size_t newRawSize);
 	};
@@ -58,6 +61,7 @@ namespace DarlingServer {
 		struct cmsghdr* _controlHeader = nullptr;
 		Address _socketAddress;
 		std::function<void()> _sendNotificationCallback = nullptr;
+		std::function<void(int)> _sendFailureCallback = nullptr;
 
 		void _initWithOther(Message&&);
 		void _cleanupSelf();
@@ -108,7 +112,8 @@ namespace DarlingServer {
 		std::vector<uint8_t>& data();
 		const std::vector<uint8_t>& data() const;
 
-		Address address() const;
+		// a reference: the send path checks `isEmpty()` on it for every message it sends
+		const Address& address() const;
 		void setAddress(Address address);
 
 		bool copyCredentialsOut(struct ucred& outputCredentials) const;
@@ -125,6 +130,12 @@ namespace DarlingServer {
 
 		std::function<void()> sendNotificationCallback() const;
 		void setSendNotificationCallback(std::function<void()> sendNotificationCallback);
+
+		/**
+		 * Called with an errno value when the message is dropped instead of sent.
+		 */
+		std::function<void(int)> sendFailureCallback() const;
+		void setSendFailureCallback(std::function<void(int)> sendFailureCallback);
 
 		/**
 		 * Returns an array of all the descritors currently owned by this Message.
@@ -184,7 +195,10 @@ namespace DarlingServer {
 		mutable std::mutex _lock;
 		std::function<void()> _messageArrivalNotificationCallback = nullptr;
 
-		bool _sendManyLocked(int socket);
+		// the failure callbacks of the messages it dropped (with their errno) go to `failures`, to be run once `_lock` is released
+		using SendFailures = std::vector<std::pair<std::function<void(int)>, int>>;
+		bool _sendManyLocked(int socket, SendFailures& failures);
+		static void _runSendFailures(SendFailures& failures);
 		// x86Sim (willi/darlingserver#15): receiveMany()'s buffers, made on its first call; a slot is replaced only once
 		// its message is taken
 		std::vector<Message> _receiveSlots;
@@ -227,6 +241,12 @@ namespace DarlingServer {
 		 * ENOMEM it must retry on a timer (retryTimeoutMs()).
 		 */
 		bool sendMany(int socket);
+
+		/**
+		 * Messages dropped for good since the server started (process-wide, across all queues), for the state dump.
+		 */
+		static uint64_t outgoingDropCount();
+		static uint64_t incomingDropCount();
 
 		/**
 		 * How soon the owner of the queue has to call sendMany() again, as an epoll_wait() timeout: a few milliseconds

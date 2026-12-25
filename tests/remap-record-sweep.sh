@@ -59,14 +59,14 @@ typedef enum { dtape_memory_flag_none = 0, dtape_memory_flag_fixed = 1 << 0, dta
 
 /* duct-tape/internal-include/darlingserver/duct-tape/memory.h, with the RB tree replaced by an array sorted by address. */
 typedef struct { int refcount; int memfd; uint64_t size, device, inode; bool identified; } dtape_map_shared_descriptor_t;
-typedef struct dtape_map_shared_entry { uint64_t address, size, page_offset; dtape_map_shared_descriptor_t* descriptor; uint64_t serial; } dtape_map_shared_entry_t;
+typedef struct dtape_map_shared_entry { uint64_t address, size, page_offset; dtape_map_shared_descriptor_t* descriptor; uint64_t serial, generation; } dtape_map_shared_entry_t;
 struct entry_set { size_t count; dtape_map_shared_entry_t* entries[4096]; };
 struct dtape_task { void* context; };
 typedef struct dtape_map {
     struct dtape_task* dtape_task;
     struct entry_set shared_entries;
     int shared_entry_lock;
-    uint64_t shared_entry_serial;
+    uint64_t shared_entry_serial, shared_entry_generation;
     size_t shared_entry_count, shared_entry_sweep_at;
 } dtape_map_t, *vm_map_t;
 #define RB_FOREACH(entry, name, set) for (size_t i_ = 0; i_ < (set)->count && ((entry) = (set)->entries[i_], 1); i_++)

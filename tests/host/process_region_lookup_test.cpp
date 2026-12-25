@@ -1,10 +1,12 @@
 // A lookup of an address that no region covers (the normal case when a caller walks the address space) must be
 // answered by PROCMAP_QUERY alone, without reading the `/proc/<pid>/maps` text: that read costs time in proportion
-// to the number of mappings and is paid on the server's call loop.
+// to the number of mappings and is paid on the server's call loop. Without PROCMAP_QUERY, a snapshot of every mapping
+// comes from one reading of the text and describes each mapping as a lookup of its address does.
 //
-// Process::_queryRegion() and Process::memoryRegionInfo() are the real ones, cut out of src/process.cpp by
-// tests/host/extract-static.sh into the file named by REGION_LOOKUP_INC; the helpers they call come from the same
-// file (PROCESS_MAPS_INC), and Process itself and the log are stand-ins. The process looked up is this one.
+// Process::_queryRegion(), Process::memoryRegionInfo() and Process::memoryRegionsSnapshot() are the real ones, cut out
+// of src/process.cpp by tests/host/extract-static.sh into the file named by REGION_LOOKUP_INC; the helpers they call
+// come from the same file (PROCESS_MAPS_INC), and Process itself and the log are stand-ins. The process looked up is
+// this one.
 // The bytes the lookups read from procfs are taken from `rchar` in /proc/self/io.
 #include <atomic>
 #include <cerrno>
@@ -26,6 +28,7 @@
 #include <linux/fs.h>
 #include <sys/ioctl.h>
 #include <sys/mman.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
 #include "procmap-query.h"
@@ -64,6 +67,7 @@ namespace DarlingServer {
 			uint64_t device;
 			uint64_t inode;
 			bool shared;
+			bool anonShared;
 		};
 
 		Process(): _pid(getpid()) {}
@@ -75,6 +79,7 @@ namespace DarlingServer {
 
 		MemoryRegionInfo memoryRegionInfo(uintptr_t address) const;
 		uintptr_t getNextRegion(uintptr_t address) const;
+		std::optional<std::vector<MemoryRegionInfo>> memoryRegionsSnapshot() const;
 
 	private:
 		pid_t _pid;
@@ -82,7 +87,7 @@ namespace DarlingServer {
 		mutable int _mapsFd = -1;
 		bool isDead() const { return false; }
 		enum class RegionQuery { found, absent, unavailable };
-		RegionQuery _queryRegion(uintptr_t address, bool coveringOrNext, uintptr_t& start, uintptr_t& end, int& protection, bool& shared, uint64_t& offset, uint64_t* device = nullptr, uint64_t* inode = nullptr) const;
+		RegionQuery _queryRegion(uintptr_t address, bool coveringOrNext, uintptr_t& start, uintptr_t& end, int& protection, bool& shared, uint64_t& offset, uint64_t* device = nullptr, uint64_t* inode = nullptr, bool* anonShared = nullptr) const;
 		friend std::ostream& operator<<(std::ostream& out, const Process&) { return out << "process"; }
 	};
 }
@@ -155,6 +160,76 @@ int main() {
 	auto processReference = std::make_shared<DarlingServer::Process>();
 	const DarlingServer::Process& process = *processReference;
 	using DarlingServer::Thread;
+
+	// the snapshot of every mapping: only without PROCMAP_QUERY, from one reading of the text (any kernel can run this)
+	{
+		int runsBefore = Thread::blockingRuns;
+		CHECK(!process.memoryRegionsSnapshot(), "no snapshot while PROCMAP_QUERY has not been found missing (a lookup per address is cheap)");
+		CHECK(Thread::blockingRuns == runsBefore, "... and nothing is read for it");
+
+		// a shared anonymous mapping and a memfd mapping, as the server's memory entries are
+		char* anon = (char*)mmap(nullptr, 3 * page, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0);
+		int memfd = memfd_create("region-lookup-test", MFD_CLOEXEC);
+		CHECK(anon != MAP_FAILED && memfd >= 0 && ftruncate(memfd, 4 * page) == 0, "[setup] map shared memory");
+		char* shared = (char*)mmap(nullptr, 2 * page, PROT_READ, MAP_SHARED, memfd, 2 * page);
+		struct stat memfdStat;
+		CHECK(shared != MAP_FAILED && fstat(memfd, &memfdStat) == 0, "[setup] map the memfd");
+
+		procmapQueryUnsupported = true;
+		runsBefore = Thread::blockingRuns;
+		auto snapshot = process.memoryRegionsSnapshot();
+		CHECK(snapshot.has_value(), "without PROCMAP_QUERY there is a snapshot");
+		CHECK(Thread::blockingRuns == runsBefore + 1, "... read through runBlocking() once");
+		bool sorted = snapshot && !snapshot->empty();
+		size_t areaPages = 0;
+		const DarlingServer::Process::MemoryRegionInfo* anonInfo = nullptr;
+		const DarlingServer::Process::MemoryRegionInfo* memfdInfo = nullptr;
+		for (size_t i = 0; snapshot && i < snapshot->size(); i++) {
+			const auto& info = (*snapshot)[i];
+			if (i > 0) {
+				const auto& previous = (*snapshot)[i - 1];
+				sorted &= previous.startAddress + previous.pageCount * page <= info.startAddress;
+			}
+			// (the first page of the area may have merged with a mapping before it)
+			if (info.startAddress > (uintptr_t)area && info.startAddress < (uintptr_t)area + 2 * pairs * page) {
+				areaPages += info.pageCount == 1 && (info.startAddress - (uintptr_t)area) % (2 * page) == 0;
+			}
+			if (info.startAddress == (uintptr_t)anon) {
+				anonInfo = &info;
+			}
+			if (info.startAddress == (uintptr_t)shared) {
+				memfdInfo = &info;
+			}
+		}
+		CHECK(sorted, "the snapshot lists the mappings in address order, without overlaps");
+		CHECK(areaPages == pairs - 1, "the snapshot lists every mapping of the area");
+		CHECK(anonInfo && anonInfo->pageCount == 3 && anonInfo->shared && anonInfo->anonShared,
+			"a shared anonymous mapping is shared and anonymous in the snapshot");
+		CHECK(memfdInfo && memfdInfo->pageCount == 2 && memfdInfo->shared && !memfdInfo->anonShared &&
+			memfdInfo->inode == (uint64_t)memfdStat.st_ino && memfdInfo->mapOffset == 2 * (uint64_t)page &&
+			memfdInfo->protection == PROT_READ, "a memfd mapping has its inode, offset and protection in the snapshot");
+
+		// (mappings of the area, which cannot merge with others, and the two shared ones)
+		bool sameAsLookup = snapshot.has_value();
+		for (size_t i = 0; snapshot && i < snapshot->size(); i++) {
+			const auto& info = (*snapshot)[i];
+			bool inArea = info.startAddress > (uintptr_t)area && info.startAddress < (uintptr_t)area + 2 * pairs * page;
+			if (!(inArea && i % 53 == 0) && &info != anonInfo && &info != memfdInfo) {
+				continue;
+			}
+			auto lookedUp = process.memoryRegionInfo(info.startAddress);
+			sameAsLookup &= lookedUp.startAddress == info.startAddress && lookedUp.pageCount == info.pageCount &&
+				lookedUp.protection == info.protection && lookedUp.mapOffset == info.mapOffset &&
+				lookedUp.device == info.device && lookedUp.inode == info.inode && lookedUp.shared == info.shared &&
+				lookedUp.anonShared == info.anonShared;
+		}
+		CHECK(sameAsLookup, "each mapping in the snapshot is described as a lookup of its address describes it");
+		procmapQueryUnsupported = false;
+
+		munmap(shared, 2 * page);
+		close(memfd);
+		munmap(anon, 3 * page);
+	}
 	{
 		int fd = open("/proc/self/maps", O_RDONLY | O_CLOEXEC);
 		struct procmap_query query;

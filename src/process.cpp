@@ -1354,6 +1354,45 @@ bool DarlingServer::Process::regionResidency(uintptr_t startAddress, uint64_t& p
 	return true;
 };
 
+// x86Sim: the region of a `/proc/<pid>/maps` line, once `parseMapsLine()` has split off its range, permissions and
+// offset
+static void describeMapsRegion(const std::string& line, uintptr_t startAddress, uintptr_t endAddress, const char* perms, uintptr_t mapOffset, DarlingServer::Process::MemoryRegionInfo& info) {
+	info = {};
+	info.startAddress = startAddress;
+
+	info.pageCount = (endAddress - startAddress) / sysconf(_SC_PAGESIZE);
+
+	info.mapOffset = mapOffset;
+
+	info.protection = 0;
+
+	if (strchr(perms, 'r')) {
+		info.protection |= PROT_READ;
+	}
+	if (strchr(perms, 'w')) {
+		info.protection |= PROT_WRITE;
+	}
+	if (strchr(perms, 'x')) {
+		info.protection |= PROT_EXEC;
+	}
+
+	info.shared = strchr(perms, 's') != nullptr;
+
+	// the "major:minor inode" fields that follow the offset
+	unsigned int deviceMajor = 0;
+	unsigned int deviceMinor = 0;
+	unsigned long long inode = 0;
+	if (sscanf(line.c_str(), "%*x-%*x %*s %*x %x:%x %llu", &deviceMajor, &deviceMinor, &inode) == 3) {
+		info.device = ((uint64_t)deviceMajor << 32) | deviceMinor;
+		info.inode = inode;
+	}
+
+	// x86Sim: shared anonymous memory is a shmem object Linux names "/dev/zero (deleted)"
+	int pathStart = 0;
+	sscanf(line.c_str(), "%*x-%*x %*s %*x %*x:%*x %*u %n", &pathStart);
+	info.anonShared = info.shared && pathStart > 0 && line.compare(pathStart, 9, "/dev/zero") == 0;
+};
+
 DarlingServer::Process::MemoryRegionInfo DarlingServer::Process::memoryRegionInfo(uintptr_t address) const {
 	if (isDead()) {
 		throw std::system_error(ESRCH, std::generic_category(), "dead process; can't call memoryRegionInfo");
@@ -1403,37 +1442,7 @@ DarlingServer::Process::MemoryRegionInfo DarlingServer::Process::memoryRegionInf
 				continue;
 			}
 
-			info.pageCount = (endAddress - info.startAddress) / sysconf(_SC_PAGESIZE);
-
-			info.mapOffset = mapOffset;
-
-			info.protection = 0;
-
-			if (strchr(perms, 'r')) {
-				info.protection |= PROT_READ;
-			}
-			if (strchr(perms, 'w')) {
-				info.protection |= PROT_WRITE;
-			}
-			if (strchr(perms, 'x')) {
-				info.protection |= PROT_EXEC;
-			}
-
-			info.shared = strchr(perms, 's') != nullptr;
-
-			// the "major:minor inode" fields that follow the offset
-			unsigned int deviceMajor = 0;
-			unsigned int deviceMinor = 0;
-			unsigned long long inode = 0;
-			if (sscanf(line.c_str(), "%*x-%*x %*s %*x %x:%x %llu", &deviceMajor, &deviceMinor, &inode) == 3) {
-				info.device = ((uint64_t)deviceMajor << 32) | deviceMinor;
-				info.inode = inode;
-			}
-
-			// x86Sim: shared anonymous memory is a shmem object Linux names "/dev/zero (deleted)"
-			int pathStart = 0;
-			sscanf(line.c_str(), "%*x-%*x %*s %*x %*x:%*x %*u %n", &pathStart);
-			info.anonShared = info.shared && pathStart > 0 && line.compare(pathStart, 9, "/dev/zero") == 0;
+			describeMapsRegion(line, info.startAddress, endAddress, perms, mapOffset, info);
 
 			*listed = info;
 			return;
@@ -1448,6 +1457,53 @@ DarlingServer::Process::MemoryRegionInfo DarlingServer::Process::memoryRegionInf
 	}
 
 	throw std::system_error(EFAULT, std::generic_category());
+};
+
+std::optional<std::vector<DarlingServer::Process::MemoryRegionInfo>> DarlingServer::Process::memoryRegionsSnapshot() const {
+	// with PROCMAP_QUERY a lookup per address is one ioctl; only without it is one reading of the text cheaper
+	if (!procmapQueryUnsupported.load(std::memory_order_relaxed) || isDead()) {
+		return std::nullopt;
+	}
+
+	auto regions = std::make_shared<std::optional<std::vector<MemoryRegionInfo>>>();
+	Thread::runBlocking([this, keepAlive = shared_from_this(), regions]() {
+		std::ifstream file("/proc/" + std::to_string(_pid) + "/maps");
+		if (!file) {
+			return;
+		}
+		std::vector<MemoryRegionInfo> list;
+		std::string line;
+		uintptr_t previousEnd = 0;
+		while (std::getline(file, line)) {
+			uintptr_t startAddress;
+			uintptr_t endAddress;
+			char perms[8];
+			uintptr_t mapOffset;
+
+			if (!parseMapsLine(line, startAddress, endAddress, perms, mapOffset)) {
+				processLog.warning() << "Encountered malformed `/proc/<pid>/maps` entry? Definitely a bug (on our part)." << processLog.endLog;
+				continue;
+			}
+
+			// The kernel lists the mappings in address order, but it writes the text in pieces and lets the process
+			// change its mappings in between: a mapping that grew or merged across the end of a piece is listed again,
+			// starting below the end of the line before. Callers look addresses up by bisection, so such a reading is
+			// not a snapshot; they look each address up instead.
+			if (startAddress < previousEnd) {
+				return;
+			}
+			previousEnd = endAddress;
+
+			list.emplace_back();
+			describeMapsRegion(line, startAddress, endAddress, perms, mapOffset, list.back());
+		}
+		if (file.bad()) {
+			return;
+		}
+		*regions = std::move(list);
+	});
+
+	return std::move(*regions);
 };
 
 #if DSERVER_EXTENDED_DEBUG

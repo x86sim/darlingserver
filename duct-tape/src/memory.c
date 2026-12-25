@@ -168,6 +168,7 @@ vm_map_t dtape_vm_map_create(struct dtape_task* task) {
 	RB_INIT(&map->shared_entries);
 	map->max_entry_size = 0;
 	map->last_prune_ns = 0;
+	map->shared_entry_generation = 0;
 	dtape_mutex_init(&map->shared_entry_lock);
 
 	dtape_mutex_lock(&all_maps_lock);
@@ -263,6 +264,7 @@ static dtape_map_shared_entry_t* dtape_map_shared_entry_create(uint64_t address,
 	shared_entry->size = size;
 	shared_entry->page_offset = page_offset;
 	shared_entry->descriptor = descriptor;
+	shared_entry->generation = 0;
 
 	dtape_map_shared_descriptor_retain(descriptor);
 
@@ -278,6 +280,7 @@ static void dtape_map_insert_shared_entry_locked(dtape_map_t* map, dtape_map_sha
 	if (shared_entry->size > map->max_entry_size) {
 		map->max_entry_size = shared_entry->size;
 	}
+	shared_entry->generation = ++map->shared_entry_generation;
 	dtape_map_shared_entry_t* replaced = RB_INSERT(dtape_map_shared_entry_head, &map->shared_entries, shared_entry);
 	if (replaced) {
 		// the task mapped the new entry's object over the one that was mapped at this address
@@ -421,15 +424,48 @@ static size_t dtape_map_find_shared_entries_locked(dtape_map_t* map, uint64_t ad
 // time new entries appear). A memfd still referenced by a memory entry port stays (that is a real reference).
 #define DTAPE_PRUNE_INTERVAL_NS (2ULL * 1000 * 1000 * 1000)
 
+// whether `info`, the mapping that covers `address`, is still the entry's memfd at the entry's offset
+static bool dtape_region_maps_entry(vm_map_t map, const dtape_memory_region_info_t* info, uint64_t address, dtape_map_shared_entry_t* entry) {
+	return info->shared && info->inode == entry->descriptor->inode &&
+		info->map_offset + (address - info->start_address) == (entry->page_offset << map->dtape_page_shift) + (address - entry->address);
+};
+
 static bool dtape_entry_still_mapped(vm_map_t map, uint64_t address, dtape_map_shared_entry_t* entry) {
 	dtape_memory_region_info_t info;
 	if (!dtape_hooks->task_get_memory_region_info(map->dtape_task->context, address, &info)) {
 		return false;
 	}
-	return info.shared && info.inode == entry->descriptor->inode &&
-		info.map_offset + (address - info.start_address) == (entry->page_offset << map->dtape_page_shift) + (address - entry->address);
+	return dtape_region_maps_entry(map, &info, address, entry);
 };
 
+// the same check against a snapshot of the mappings (sorted by address, see task_snapshot_memory_regions)
+static bool dtape_entry_still_mapped_in(vm_map_t map, const dtape_memory_region_info_t* regions, size_t count, uint64_t address, dtape_map_shared_entry_t* entry) {
+	size_t low = 0, high = count;
+	while (low < high) {
+		size_t middle = low + (high - low) / 2;
+		if (regions[middle].start_address <= address) {
+			low = middle + 1;
+		} else {
+			high = middle;
+		}
+	}
+	if (low == 0) {
+		return false;
+	}
+	const dtape_memory_region_info_t* info = &regions[low - 1];
+	if (address >= info->start_address + (info->page_count << map->dtape_page_shift)) {
+		return false;
+	}
+	return dtape_region_maps_entry(map, info, address, entry);
+};
+
+// x86Sim: on a kernel without PROCMAP_QUERY (before Linux 6.11) each lookup reads the whole /proc/<pid>/maps text
+// off the call loop (Thread::runBlocking), and the prune made up to two lookups per entry with the entry lock held.
+// backboardd has a few hundred entries and about a thousand mappings: each of its prunes held the lock for 100-500 ms,
+// every few seconds (before #14, a resume from runBlocking() could also wait for an unrelated wakeup, and the lock was
+// held for minutes). Every mach_vm_map of a memory entry into the task inserts an entry and waits for that lock, so
+// CoreAnimation's render server stopped in Shmem::decode and frames were late. The mappings are now read once per
+// prune, without the lock held; an entry inserted after they were read is kept until the next prune.
 static void dtape_map_prune_shared_entries(vm_map_t map) {
 	uint64_t now = mach_absolute_time(); // nanoseconds here (_rtc_nanotime_read)
 	dtape_mutex_lock(&map->shared_entry_lock);
@@ -438,19 +474,46 @@ static void dtape_map_prune_shared_entries(vm_map_t map) {
 		return;
 	}
 	map->last_prune_ns = now;
+	uint64_t generation = map->shared_entry_generation;
+	dtape_mutex_unlock(&map->shared_entry_lock);
+
+	dtape_memory_region_info_t* regions = NULL;
+	size_t region_count = 0;
+	bool snapshot = dtape_hooks->task_snapshot_memory_regions &&
+		dtape_hooks->task_snapshot_memory_regions(map->dtape_task->context, &regions, &region_count);
+
+	// the entries that go are destroyed once the lock is released: the last reference to a memfd closes it, and the
+	// kernel frees its pages then (about 1 ms an entry for backboardd's buffers)
+	dtape_map_shared_entry_head_t dead = RB_INITIALIZER(&dead);
+	dtape_mutex_lock(&map->shared_entry_lock);
 	dtape_map_shared_entry_t* entry;
 	dtape_map_shared_entry_t* tmp;
 	RB_FOREACH_SAFE(entry, dtape_map_shared_entry_head, &map->shared_entries, tmp) {
+		if (snapshot && entry->generation > generation) {
+			// inserted after the mappings were read: the snapshot may not show its mapping yet
+			continue;
+		}
 		uint64_t last = entry->address + entry->size - (1ULL << map->dtape_page_shift);
 		// kept while either end is still that memfd at that offset (a partial munmap keeps the rest shared)
-		if (dtape_entry_still_mapped(map, entry->address, entry) || (last != entry->address && dtape_entry_still_mapped(map, last, entry))) {
+		bool mapped = snapshot ?
+			(dtape_entry_still_mapped_in(map, regions, region_count, entry->address, entry) ||
+				(last != entry->address && dtape_entry_still_mapped_in(map, regions, region_count, last, entry))) :
+			(dtape_entry_still_mapped(map, entry->address, entry) ||
+				(last != entry->address && dtape_entry_still_mapped(map, last, entry)));
+		if (mapped) {
 			continue;
 		}
 		RB_REMOVE(dtape_map_shared_entry_head, &map->shared_entries, entry);
-		dtape_map_shared_entry_destroy(entry);
+		RB_INSERT(dtape_map_shared_entry_head, &dead, entry);
 		x86sim_rpcstat_slot(415); // entries pruned (memory-entry counters, X86SIM_MSTAT below)
 	}
 	dtape_mutex_unlock(&map->shared_entry_lock);
+	free(regions);
+
+	RB_FOREACH_SAFE(entry, dtape_map_shared_entry_head, &dead, tmp) {
+		RB_REMOVE(dtape_map_shared_entry_head, &dead, entry);
+		dtape_map_shared_entry_destroy(entry);
+	}
 };
 
 // x86Sim (RAM 13): a map's entries used to be pruned only when that process shared something again, so a process

@@ -362,6 +362,10 @@ namespace DarlingServer {
 
 		MemoryInfo memoryInfo() const;
 		MemoryRegionInfo memoryRegionInfo(uintptr_t address) const;
+		// x86Sim: every mapping, in address order, from one reading of `/proc/<pid>/maps`. std::nullopt while lookups go
+		// through PROCMAP_QUERY (memoryRegionInfo() is then cheap for each address: the kernel has it, or no lookup has
+		// found it missing yet), or when the mappings could not be read in order
+		std::optional<std::vector<MemoryRegionInfo>> memoryRegionsSnapshot() const;
 		// counts the resident pages of the mapping that starts at `startAddress`, split into pages only this process
 		// maps and pages shared with other mappings (from `/proc/<pid>/smaps`); false if there is no such mapping
 		bool regionResidency(uintptr_t startAddress, uint64_t& privatePages, uint64_t& sharedPages) const;

@@ -397,33 +397,58 @@ struct DTapeHooks {
 		return true;
 	};
 
-	static bool dtape_hook_task_get_memory_region_info(void* task_context, uintptr_t address, dtape_memory_region_info_t* memory_region_info) {
-		int protection;
-		try {
-			auto info = static_cast<DarlingServer::Process*>(task_context)->memoryRegionInfo(address);
-			memory_region_info->start_address = info.startAddress;
-			memory_region_info->page_count = info.pageCount;
-			memory_region_info->map_offset = info.mapOffset;
-			memory_region_info->device = info.device;
-			memory_region_info->inode = info.inode;
-			protection = info.protection;
-			memory_region_info->shared = info.shared;
-			memory_region_info->anon_shared = info.anonShared; // x86Sim
-		} catch (...) {
-			return false;
-		}
+	// (not a hook) a region as the process describes it, in the terms of dtape_memory_region_info_t
+	static void toDtapeRegionInfo(const DarlingServer::Process::MemoryRegionInfo& info, dtape_memory_region_info_t* memory_region_info) {
+		memory_region_info->start_address = info.startAddress;
+		memory_region_info->page_count = info.pageCount;
+		memory_region_info->map_offset = info.mapOffset;
+		memory_region_info->device = info.device;
+		memory_region_info->inode = info.inode;
+		memory_region_info->shared = info.shared;
+		memory_region_info->anon_shared = info.anonShared; // x86Sim
 		memory_region_info->protection = dtape_memory_protection_none;
-		if (protection & PROT_READ) {
+		if (info.protection & PROT_READ) {
 			// for some reason, we can't just do `|=`;
 			// the compiler complains about "can't assign `int` to `dtape_memory_protection`" or something like that
 			memory_region_info->protection = (dtape_memory_protection_t)(memory_region_info->protection | dtape_memory_protection_read);
 		}
-		if (protection & PROT_WRITE) {
+		if (info.protection & PROT_WRITE) {
 			memory_region_info->protection = (dtape_memory_protection_t)(memory_region_info->protection | dtape_memory_protection_write);
 		}
-		if (protection & PROT_EXEC) {
+		if (info.protection & PROT_EXEC) {
 			memory_region_info->protection = (dtape_memory_protection_t)(memory_region_info->protection | dtape_memory_protection_execute);
 		}
+	};
+
+	static bool dtape_hook_task_get_memory_region_info(void* task_context, uintptr_t address, dtape_memory_region_info_t* memory_region_info) {
+		try {
+			toDtapeRegionInfo(static_cast<DarlingServer::Process*>(task_context)->memoryRegionInfo(address), memory_region_info);
+		} catch (...) {
+			return false;
+		}
+		return true;
+	};
+
+	// x86Sim: see dtape_hook_task_snapshot_memory_regions_f
+	static bool dtape_hook_task_snapshot_memory_regions(void* task_context, dtape_memory_region_info_t** out_regions, size_t* out_count) {
+		std::optional<std::vector<DarlingServer::Process::MemoryRegionInfo>> regions;
+		try {
+			regions = static_cast<DarlingServer::Process*>(task_context)->memoryRegionsSnapshot();
+		} catch (...) {
+			return false;
+		}
+		if (!regions) {
+			return false;
+		}
+		auto array = static_cast<dtape_memory_region_info_t*>(malloc(std::max<size_t>(regions->size(), 1) * sizeof(dtape_memory_region_info_t)));
+		if (!array) {
+			return false;
+		}
+		for (size_t i = 0; i < regions->size(); ++i) {
+			toDtapeRegionInfo((*regions)[i], &array[i]);
+		}
+		*out_regions = array;
+		*out_count = regions->size();
 		return true;
 	};
 
@@ -620,6 +645,7 @@ struct DTapeHooks {
 		.task_get_cpu_times = dtape_hook_task_get_cpu_times,
 		.task_get_event_counts = dtape_hook_task_get_event_counts,
 		.task_get_memory_region_info = dtape_hook_task_get_memory_region_info,
+		.task_snapshot_memory_regions = dtape_hook_task_snapshot_memory_regions,
 		.task_allocate_pages = dtape_hook_task_allocate_pages,
 		.task_free_pages = dtape_hook_task_free_pages,
 		.task_map_file = dtape_hook_task_map_file,

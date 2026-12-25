@@ -447,6 +447,11 @@ namespace DarlingServer {
 
 		uintptr_t getNextRegion(uintptr_t address) const;
 
+		// x86Sim: the first run of pages in [start, end) that this process ever used, in private anonymous memory: `usedStart` is
+		// `end` when there is none, and gaps of less than 64 pages count as used. A page that is neither present nor swapped out
+		// reads as zeros. False when /proc/<pid>/pagemap can't be read.
+		bool findUsedMemory(uintptr_t start, uintptr_t end, uintptr_t& usedStart, uintptr_t& usedEnd) const;
+
 		/**
 		 * Informs this Process instance that the process it was managing has died.
 		 */

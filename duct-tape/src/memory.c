@@ -1454,15 +1454,33 @@ static bool x86sim_zero_page(const uint8_t* p, size_t len) {
 	}
 	return true;
 };
-static kern_return_t x86sim_fill_memfd(vm_map_t map, uintptr_t start, int fd, uint64_t fd_offset, size_t size) {
+// Of the task's own memory (`region`: private and anonymous) only the pages that were ever used are read. Reading an untouched one
+// makes the kernel put a zero page there: 131,000 page faults for each of the 512 MB regions that JavaScriptCore reserves for its
+// code and maps a second time (three of them when Safari starts), a third of a second each with every other call waiting.
+static kern_return_t x86sim_fill_memfd(vm_map_t map, uintptr_t start, int fd, uint64_t fd_offset, size_t size, const dtape_memory_region_info_t* region) {
 	enum { chunk = 256 << 10, page = 4096 };
+	// (writable: the kernel's own mappings, such as the vdso, look the same otherwise)
+	const bool own = !region->shared && region->inode == 0 && (region->protection & dtape_memory_protection_write);
+	size_t used_end = own ? 0 : size;
 	uint8_t* buf = malloc(chunk);
 	if (!buf) {
 		return KERN_RESOURCE_SHORTAGE;
 	}
 	kern_return_t kr = KERN_SUCCESS;
-	for (size_t done = 0; done < size && kr == KERN_SUCCESS; done += chunk) {
-		size_t n = size - done < chunk ? size - done : chunk;
+	for (size_t done = 0, n; done < size && kr == KERN_SUCCESS; done += n) {
+		if (done >= used_end) {
+			uintptr_t from, to;
+			if (!dtape_hooks->task_find_used_memory(map->dtape_task->context, start + done, start + size, &from, &to)) {
+				from = start + done;
+				to = start + size;
+			}
+			done = from - start;
+			used_end = to - start;
+			if (done >= size) {
+				break;
+			}
+		}
+		n = used_end - done < chunk ? used_end - done : chunk;
 		kr = copyinmap(map, start + done, buf, n);
 		size_t i = 0;
 		while (i < n && kr == KERN_SUCCESS) {
@@ -1534,7 +1552,7 @@ static kern_return_t x86sim_share_pieces(vm_map_t map, uintptr_t start, size_t s
 			at = piece_end;   // a guard (PROT_NONE): nothing to copy, and it stays as it is
 			continue;
 		}
-		kern_return_t kr = x86sim_fill_memfd(map, at, memfd, at - start, piece_end - at);
+		kern_return_t kr = x86sim_fill_memfd(map, at, memfd, at - start, piece_end - at, &ri);
 		if (kr != KERN_SUCCESS) {
 			return kr;
 		}
@@ -1715,7 +1733,7 @@ static kern_return_t dtape_share_region(vm_map_t map, uintptr_t start, size_t si
 	}
 
 	// same race as in mach_vm_remap_external_shared: writes between the copy and the remap are lost
-	kern_return_t kr = x86sim_fill_memfd(map, start, memfd, 0, size);
+	kern_return_t kr = x86sim_fill_memfd(map, start, memfd, 0, size, &region_info);
 	X86SIM_MSTAT(snapshot ? 6 : 5);
 	x86sim_rpcstat_add(411, size >> 10);
 	if (kr == KERN_SUCCESS && snapshot) {

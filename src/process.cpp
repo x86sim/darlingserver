@@ -46,6 +46,7 @@
 #include <string>
 #include <vector>
 
+#include "linux-syscalls.h"
 #include "procmap-query.h"
 #include <string_view> // x86Sim
 

@@ -216,6 +216,13 @@ add_custom_command(
 	VERBATIM
 )
 add_custom_command(
+	OUTPUT ${gen}/shared_entry_prune.inc
+	COMMAND ${CMAKE_COMMAND} -E make_directory ${gen}
+	COMMAND sh ${host}/shared-entry-prune-inc.sh ${root} ${gen}/shared_entry_prune.inc
+	DEPENDS ${host}/shared-entry-prune-inc.sh ${host}/extract-static.sh ${root}/duct-tape/src/memory.c
+	VERBATIM
+)
+add_custom_command(
 	OUTPUT ${gen}/exception_codes.inc
 	COMMAND ${CMAKE_COMMAND} -E make_directory ${gen}
 	COMMAND ${host}/exception-codes-inc.sh ${root} ${gen}/exception_codes.inc ${CMAKE_SYSTEM_PROCESSOR}
@@ -370,6 +377,12 @@ target_include_directories(dserver_exception_codes_test PRIVATE ${root}/duct-tap
 dserver_host_test(arm64_step SOURCES ${host}/arm64_step_test.c ${root}/duct-tape/src/arm64-step.c)
 target_compile_options(dserver_arm64_step_test PRIVATE -std=gnu11)
 target_include_directories(dserver_arm64_step_test PRIVATE ${root}/duct-tape/internal-include)
+
+# a map's shared entries are pruned without the entry lock held while the process's mappings are read
+dserver_host_test(shared_entry_prune SOURCES ${host}/shared_entry_prune_test.c ${gen}/shared_entry_prune.inc)
+target_compile_options(dserver_shared_entry_prune_test PRIVATE -std=gnu11)
+target_compile_definitions(dserver_shared_entry_prune_test PRIVATE SHARED_ENTRY_PRUNE_INC="${gen}/shared_entry_prune.inc")
+target_include_directories(dserver_shared_entry_prune_test PRIVATE ${root}/duct-tape/include ${root}/duct-tape/xnu/libkern)
 
 # the perf events behind the x86 debug registers
 dserver_host_test(hw_breakpoints SOURCES ${host}/hw_breakpoints_test.cpp ${root}/src/hw-breakpoints.cpp)

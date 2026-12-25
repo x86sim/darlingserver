@@ -38,6 +38,8 @@ typedef struct dtape_map_shared_entry {
 	uint64_t size;
 	uint64_t page_offset;
 	dtape_map_shared_descriptor_t* descriptor;
+	// x86Sim: the map's `shared_entry_generation` when the entry was inserted (see dtape_map_prune_shared_entries)
+	uint64_t generation;
 } dtape_map_shared_entry_t;
 
 typedef RB_HEAD(dtape_map_shared_entry_head, dtape_map_shared_entry) dtape_map_shared_entry_head_t;
@@ -54,6 +56,9 @@ struct _vm_map {
 	uint64_t max_entry_size;
 	// x86Sim: when the entries were last checked against the process's mappings (dtape_map_prune_shared_entries)
 	uint64_t last_prune_ns;
+	// x86Sim: counts the entries ever inserted; an entry inserted after a prune took its snapshot of the process's
+	// mappings is newer than that snapshot and is kept by that prune
+	uint64_t shared_entry_generation;
 	// x86Sim: a link in the list of all maps (dtape_memory_sweep_tick checks every map's entries in turn)
 	struct _vm_map* all_next;
 	struct _vm_map** all_prev;

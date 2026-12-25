@@ -71,6 +71,11 @@ typedef bool (*dtape_hook_task_get_memory_info_f)(void* task_context, dtape_memo
 typedef bool (*dtape_hook_task_get_cpu_times_f)(void* task_context, dtape_task_cpu_times_t* cpu_times);
 typedef bool (*dtape_hook_task_get_event_counts_f)(void* task_context, dtape_task_event_counts_t* event_counts);
 typedef bool (*dtape_hook_task_get_memory_region_info_f)(void* task_context, uintptr_t address, dtape_memory_region_info_t* memory_region_info);
+// x86Sim: every mapping of the task, sorted by address and not overlapping, from one reading of its
+// /proc/<pid>/maps; the array is the caller's to free(). Returns false while a lookup per address is cheap (it goes
+// through PROCMAP_QUERY) or when the mappings could not be read in order: the caller then asks
+// task_get_memory_region_info for each address
+typedef bool (*dtape_hook_task_snapshot_memory_regions_f)(void* task_context, dtape_memory_region_info_t** out_regions, size_t* out_count);
 typedef uintptr_t (*dtape_hook_task_allocate_pages_f)(void* task_context, size_t page_count, int protection, uintptr_t address_hint, dtape_memory_flags_t flags);
 typedef int (*dtape_hook_task_free_pages_f)(void* task_context, uintptr_t address, size_t page_count);
 typedef uintptr_t (*dtape_hook_task_map_file_f)(void* task_context, int fd, size_t page_count, int protection, uintptr_t address_hint, size_t page_offset, dtape_memory_flags_t flags);
@@ -153,6 +158,7 @@ typedef struct dtape_hooks {
 	dtape_hook_task_get_cpu_times_f task_get_cpu_times;
 	dtape_hook_task_get_event_counts_f task_get_event_counts;
 	dtape_hook_task_get_memory_region_info_f task_get_memory_region_info;
+	dtape_hook_task_snapshot_memory_regions_f task_snapshot_memory_regions;
 	dtape_hook_task_allocate_pages_f task_allocate_pages;
 	dtape_hook_task_free_pages_f task_free_pages;
 	dtape_hook_task_map_file_f task_map_file;

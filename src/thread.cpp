@@ -924,11 +924,6 @@ doneWorking:
 				Server::sharedInstance().scheduleThread(shared_from_this());
 			}
 		}
-		else if (!_terminating && !_dead && _pendingCall && !_pendingCallOverride) {
-			// x86Sim (willi/darlingserver#13 W1): a call that came in while this one ran may have found the thread
-			// still running; nothing else would run it. The claim drops this if its own entry hasn't started.
-			Server::sharedInstance().scheduleThread(shared_from_this());
-		}
 
 		_rwlock.unlock();
 	}

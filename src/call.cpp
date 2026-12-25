@@ -20,6 +20,7 @@
 #define _GNU_SOURCE 1
 #include <darlingserver/launch-requirement.h>
 #include <signal.h>
+#include <darlingserver/run-mode.hpp>
 #include <darlingserver/call.hpp>
 #include <darlingserver/server.hpp>
 #include <sys/uio.h>
@@ -3626,3 +3627,39 @@ void DarlingServer::Call::KernelControlAttachUtun::processCall() {
 	}
 	_sendReply(status, unit);
 }
+
+// x86Sim: without a PID namespace (non-root mode) the kernel's kill(-1) and killpg reach every process of the user on
+// the host. As XNU sends kill(-1) to every process but the caller and the system ones (launchd here), and killpg to
+// every member of the group, both go to the container's processes only: the ones this server knows.
+void DarlingServer::Call::SignalContainer::processCall() {
+	if (RunMode::current() != RunMode::Mode::NonRoot) {
+		_sendReply(-ENOSYS);
+		return;
+	}
+
+	auto thread = _thread.lock();
+	auto caller = thread ? thread->process() : nullptr;
+	if (!caller || _body.target > -1 || _body.signal < 0 || _body.signal >= NSIG) {
+		_sendReply(caller ? -EINVAL : -ESRCH);
+		return;
+	}
+
+	bool found = false, denied = false;
+	for (const auto& process: processRegistry().copyEntries()) {
+		const pid_t pid = process->id();
+		// the kernel process has no pid of its own (-1): kill() of it would be the broadcast again
+		if (pid <= 0)
+			continue;
+		if (_body.target == -1) {
+			if (process == caller || pid == RunMode::launchdPid())
+				continue;
+		} else if (getpgid(pid) != -_body.target) {
+			continue;
+		}
+		if (kill(pid, _body.signal) == 0)
+			found = true;
+		else if (errno == EPERM)
+			denied = true;
+	}
+	_sendReply(found ? 0 : denied ? -EPERM : -ESRCH);
+};

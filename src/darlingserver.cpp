@@ -1746,6 +1746,7 @@ int main(int argc, char** argv) {
 		fprintf(stderr, "launchd's process failed to set up its namespace\n");
 		exit(1);
 	}
+	DarlingServer::RunMode::setCurrent(runMode, launchdGlobalPID);
 
 	// drop our privileges
 	// x86Sim (willi/darlingserver#20): run at nice -10 while we're still root. Every Mach call and trap of every Darling

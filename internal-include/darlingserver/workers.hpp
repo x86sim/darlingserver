@@ -51,6 +51,7 @@ namespace DarlingServer {
 		// item queued by another thread (Thread::runBlocking()'s worker) waits until the owner wakes for something else.
 		std::thread::id _owner;
 		std::function<void()> _wakeOwner;
+		bool _unlimitedThreads = false;
 
 		static constexpr unsigned int minimumThreads() {
 			return (Config::singleThreadedWorkQueue) ? 1 : 2;
@@ -138,10 +139,19 @@ namespace DarlingServer {
 		};
 
 	public:
-		WorkQueue(std::function<void(WorkItem)> workerFunction, bool runInline = false, std::function<void()> wakeOwner = nullptr):
+		/**
+		 * With `runInline`, there are no threads: the work waits for drain() (x86Sim). `wakeOwner` then wakes the thread
+		 * that drains when another thread queues an item.
+		 *
+		 * With `unlimitedThreads`, a temporary worker is started whenever no worker is free, however many there are
+		 * already. This is for work that can wait for a long time (such as reading a file served by a guest process),
+		 * where a limit would leave new work waiting behind work that is stuck.
+		 */
+		WorkQueue(std::function<void(WorkItem)> workerFunction, bool runInline = false, std::function<void()> wakeOwner = nullptr, bool unlimitedThreads = false):
 			_workerFunction(workerFunction),
 			_inline(runInline),
-			_wakeOwner(std::move(wakeOwner))
+			_wakeOwner(std::move(wakeOwner)),
+			_unlimitedThreads(unlimitedThreads)
 		{
 			std::scoped_lock lock(_queueMutex);
 			if (_inline) {
@@ -264,7 +274,7 @@ namespace DarlingServer {
 
 			// if there are no threads available to perform the work AND we have less than the
 			// maximum number of worker threads currently active, spawn a temporary worker thread.
-			if (_threadsAvailable == 0 && _workerThreads.size() < maximumThreads()) {
+			if (_threadsAvailable == 0 && (_unlimitedThreads || _workerThreads.size() < maximumThreads())) {
 				std::thread worker = std::thread(&WorkQueue::worker, this, false);
 				_workerThreads[worker.get_id()] = std::move(worker);
 

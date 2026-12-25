@@ -103,6 +103,7 @@ struct Thread: std::enable_shared_from_this<Thread> {
 		std::shared_ptr<Call> interruptedCall;
 		void* handlerStackBase = nullptr;
 		StackPool::Stack handlerStack;
+		uint64_t interruptedCallSinceNs = 0;
 	};
 	int _tid = 1, _nstid = 1;
 	std::shared_mutex _rwlock;
@@ -117,6 +118,7 @@ struct Thread: std::enable_shared_from_this<Thread> {
 	bool _didSyscallReturnDuringInterrupt = false, _interruptedForSignal = false;
 	unsigned _bsdReturnValue = 0;
 	std::shared_ptr<Call> _pendingCall, _activeCall;
+	uint64_t _activeCallSinceNs = 0;
 	std::queue<std::shared_ptr<Call>> _pendingInterrupts;
 	std::stack<InterruptContext> _interrupts;
 	std::deque<int> _pendingSavedReplies;

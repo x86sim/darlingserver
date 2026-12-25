@@ -25,6 +25,7 @@
 #include <darlingserver/server.hpp>
 #include <darlingserver/logging.hpp>
 #include <filesystem>
+#include <functional>
 #include <fstream>
 #include <sstream>
 #include <cstring>
@@ -118,6 +119,95 @@ static DarlingServer::Log threadLog("thread");
 
 DarlingServer::StackPool DarlingServer::Thread::stackPool(IDLE_THREAD_STACK_COUNT, THREAD_STACK_SIZE, USE_THREAD_GUARD_PAGES);
 
+// The difference between a guest thread's ID in our PID namespace and its ID in the guest's namespace, as seen for the
+// last thread we registered. The kernel gives a new thread its IDs in all namespaces at once, and hands IDs out in
+// increasing order in each of them; our namespace sees every guest allocation (and others), so a new thread's ID here is
+// normally at or a little above its guest ID plus this offset.
+static std::atomic<pid_t> lastThreadIDOffset{0};
+
+// Returns the innermost NSpid entry of a /proc/<pid>/task/<tid>/status file: -1 if the file cannot be read
+// (e.g. there is no such thread) or has no NSpid line, -2 if its NSpid line cannot be parsed.
+static pid_t readInnermostNSpid(const std::string& statusPath) {
+	std::ifstream statusFile(statusPath);
+	if (!statusFile) {
+		return -1;
+	}
+
+	std::string line;
+	while (std::getline(statusFile, line)) {
+		if (line.compare(0, sizeof("NSpid") - 1, "NSpid") != 0) {
+			continue;
+		}
+		auto pos = line.find_last_of('\t');
+		if (pos == line.npos || pos + 1 >= line.size()) {
+			return -2;
+		}
+		try {
+			return std::stoi(line.substr(pos + 1));
+		} catch (const std::exception&) {
+			return -2;
+		}
+	}
+
+	return -1;
+};
+
+// How many IDs, starting at the predicted one, the probe below tries.
+#define THREAD_ID_PROBE_WINDOW 32
+
+// Looks for the thread of process `pid` whose ID in the innermost PID namespace is `nsid` among the
+// THREAD_ID_PROBE_WINDOW IDs starting at `nsid + offset`, without listing the process' threads.
+// Threads for which `isRegistered` returns true are skipped. Returns the thread's ID in our namespace, or -1.
+static pid_t probeThreadByNSID(pid_t pid, pid_t nsid, pid_t offset, const std::function<bool(pid_t)>& isRegistered) {
+	const std::string taskDirectory = "/proc/" + std::to_string(pid) + "/task/";
+	for (pid_t step = 0; step < THREAD_ID_PROBE_WINDOW; ++step) {
+		const pid_t candidate = nsid + offset + step;
+		if (candidate <= 0) {
+			continue;
+		}
+		// a task directory only holds the threads of that process, so a match is the thread we want
+		if (readInnermostNSpid(taskDirectory + std::to_string(candidate) + "/status") != nsid) {
+			continue;
+		}
+		if (isRegistered(candidate)) {
+			continue;
+		}
+		return candidate;
+	}
+	return -1;
+};
+
+// Looks for the same thread as the probe above among all threads of the process, leaving out the IDs that
+// the probe has already tried with the same `offset`. Returns the thread's ID in our namespace, or -1.
+static pid_t scanThreadByNSID(pid_t pid, pid_t nsid, pid_t offset, const std::function<bool(pid_t)>& isRegistered) {
+	const pid_t probed = nsid + offset;
+	for (const auto& entry: std::filesystem::directory_iterator("/proc/" + std::to_string(pid) + "/task")) {
+		pid_t candidate = 0;
+		try {
+			candidate = std::stoi(entry.path().filename().string());
+		} catch (const std::exception&) {
+			continue;
+		}
+		if (candidate - probed >= 0 && candidate - probed < THREAD_ID_PROBE_WINDOW) {
+			continue;
+		}
+		// a thread that is already registered is not the one being created; skipping it avoids
+		// reading the status file of every thread
+		if (isRegistered(candidate)) {
+			continue;
+		}
+
+		pid_t id = readInnermostNSpid((entry.path() / "status").string());
+		if (id == -2) {
+			throw std::runtime_error("Failed to parse thread ID");
+		}
+		if (id == nsid) {
+			return candidate;
+		}
+	}
+	return -1;
+};
+
 // Finds which of the given threads (all in the same process) owns the stack containing `stackHint`:
 // the one whose stack pointer is nearest below it. Each thread is briefly ptrace-attached to read
 // its registers and is always detached again. Returns -1 if no thread matches.
@@ -205,51 +295,16 @@ DarlingServer::Thread::Thread(std::shared_ptr<Process> process, NSID nsid, void*
 {
 	_tid = -1;
 
+	// first try the IDs where the thread most likely is, which costs the same however many threads the process has;
+	// then look through all of them
 	auto& scanRegistry = threadRegistry();
-	for (const auto& entry: std::filesystem::directory_iterator("/proc/" + std::to_string(process->id()) + "/task")) {
-		// a thread that is already registered is not the one being created; skipping it keeps the cost of
-		// creating a thread independent of how many threads the process already has (reading every
-		// thread's status file made each creation cost time proportional to the thread count, with the
-		// server's single loop blocked meanwhile)
-		pid_t candidate = 0;
-		try {
-			candidate = std::stoi(entry.path().filename().string());
-		} catch (const std::exception&) {
-			continue;
-		}
-		if (scanRegistry.lookupEntryByID(candidate).has_value()) {
-			continue;
-		}
-
-		std::ifstream statusFile(entry.path() / "status");
-		std::string line;
-
-		while (std::getline(statusFile, line)) {
-			if (line.substr(0, sizeof("NSpid") - 1) == "NSpid") {
-				auto pos = line.find_last_of('\t');
-				std::string id;
-
-				if (pos != line.npos) {
-					id = line.substr(pos + 1);
-				}
-
-				if (id.empty()) {
-					throw std::runtime_error("Failed to parse thread ID");
-				}
-
-				if (std::stoi(id) != _nstid) {
-					continue;
-				}
-
-				_tid = candidate;
-
-				break;
-			}
-		}
-
-		if (_tid != -1) {
-			break;
-		}
+	auto isRegistered = [&scanRegistry](pid_t id) {
+		return scanRegistry.lookupEntryByID(id).has_value();
+	};
+	const pid_t offset = lastThreadIDOffset.load(std::memory_order_relaxed);
+	_tid = probeThreadByNSID(process->id(), _nstid, offset, isRegistered);
+	if (_tid == -1) {
+		_tid = scanThreadByNSID(process->id(), _nstid, offset, isRegistered);
 	}
 
 	// if we can't determine the thread id from procfs, try some other more costly methods.
@@ -280,6 +335,8 @@ DarlingServer::Thread::Thread(std::shared_ptr<Process> process, NSID nsid, void*
 	if (_tid == -1) {
 		throw std::system_error(ESRCH, std::generic_category(), "Failed to find thread ID within darlingserver's namespace");
 	}
+
+	lastThreadIDOffset.store(_tid - static_cast<pid_t>(_nstid), std::memory_order_relaxed);
 
 	// NOTE: it's okay to use raw `this` without a shared pointer because the duct-taped thread will always live for less time than this Thread instance
 	_dtapeThread = dtape_thread_create(process->_dtapeTask, _nstid, this);
@@ -434,6 +491,7 @@ std::shared_ptr<DarlingServer::Call> DarlingServer::Thread::activeCall() const {
 void DarlingServer::Thread::makePendingCallActive() {
 	std::unique_lock lock(_rwlock);
 	_activeCall = _pendingCall;
+	_activeCallSinceNs = Server::monotonicNs();
 	_pendingCall = nullptr;
 	// Darwin's BSD syscall dispatch gives every call a fresh `int32_t retval = 0`, and a trap body may leave it
 	// untouched when there is nothing to report (ulock_wake with ULF_NO_ERRNO does). Reset it for every call so
@@ -669,8 +727,10 @@ void DarlingServer::Thread::doWork() {
 	}
 
 	if (_running) {
-		// this is probably an error
+		// the reply of the running call can reach the guest before the running worker finishes, so the guest's next
+		// call can schedule us here; the running worker reschedules us in `doneWorking`
 		microthreadLog.warning() << _tid << "(" << _nstid << "): attempt to re-run already running microthread on another thread" << microthreadLog.endLog;
+		_rerunRequested = true;
 		_rwlock.unlock();
 		return;
 	}
@@ -732,6 +792,7 @@ void DarlingServer::Thread::doWork() {
 			_interruptedContinuation = _continuationCallback;
 			_continuationCallback = nullptr;
 			_interrupts.top().interruptedCall = _activeCall;
+			_interrupts.top().interruptedCallSinceNs = _activeCallSinceNs;
 			_activeCall = nullptr;
 		}
 
@@ -750,6 +811,11 @@ void DarlingServer::Thread::doWork() {
 		if (_suspended && (_pendingCallOverride || !_pendingCall)) {
 			if (_pendingCallOverride) {
 				microthreadLog.info() << _tid << "(" << _nstid << "): thread was suspended with a pending call override and is now resuming with a pending call" << microthreadLog.endLog;
+				if (_pendingCall) {
+					// this schedule is used up resuming the interrupted call, not running the stored one (a nested
+					// interrupt); `doneWorking` schedules it once the override is gone
+					_runPendingCallAfterOverride = true;
+				}
 			}
 			// we were in the middle of processing a call and we need to resume now
 			_suspended = false;
@@ -821,6 +887,7 @@ doneWorking:
 		currentThreadVar = nullptr;
 		_running = false;
 	}
+	bool rerunRequested = std::exchange(_rerunRequested, false);
 	bool canRelease = false;
 	if (_dead) {
 		threadLog.debug() << *this << ": dead thread returning. active call? " << (!!_activeCall ? "true" : "false") << " terminating? " << (_terminating ? "true" : "false") << threadLog.endLog;
@@ -837,22 +904,25 @@ doneWorking:
 		_rwlock.unlock();
 		notifyDead();
 	} else {
-		// if we have any pending interrupts, schedule them to be processed now
-		// (we've just finished or suspended a call, so now's the time to handle interrupts)
-		if (!_terminating && !_dead && !_pendingInterrupts.empty()) {
-			if (_pendingCall) {
-				throw std::runtime_error("Need to schedule interrupt for processing, but thread has pending call");
-			}
-
+		// the flag survives a re-suspension under the override, which would otherwise schedule a resume that spins
+		bool runStoredCall = !_pendingCallOverride && std::exchange(_runPendingCallAfterOverride, false);
+		if (!_terminating && !_dead && (rerunRequested || (runStoredCall && _pendingCall))) {
+			// a call or resume was scheduled while we were running and bailed out, or a call stored under
+			// the override had its schedule spent resuming the interrupted call; pending interrupts follow
+			// once it finishes
+			Server::sharedInstance().scheduleThread(shared_from_this());
+		} else if (!_terminating && !_dead && !_pendingCall && !_pendingInterrupts.empty()) {
+			// we've just finished or suspended a call, so now's the time to handle interrupts
 			_pendingCall = _pendingInterrupts.front();
 			_pendingInterrupts.pop();
 
-			Server::sharedInstance().scheduleThread(shared_from_this());
-		}
-		else if (!_terminating && !_dead && _pendingCall && !_pendingCallOverride) {
-			// x86Sim (willi/darlingserver#13 W1): a call that came in while this one ran may have found the thread
-			// still running; nothing else would run it. The claim drops this if its own entry hasn't started.
-			Server::sharedInstance().scheduleThread(shared_from_this());
+			if (_pendingCallOverride) {
+				// the interrupted call is still suspended under the override; scheduling now would
+				// spuriously resume it instead of running the interrupt, so defer until the override clears
+				_runPendingCallAfterOverride = true;
+			} else {
+				Server::sharedInstance().scheduleThread(shared_from_this());
+			}
 		}
 
 		_rwlock.unlock();
@@ -1253,9 +1323,10 @@ void DarlingServer::Thread::kernelSync(std::function<void()> fn) {
 };
 
 static DarlingServer::WorkQueue<std::function<void()>>& blockingWorkQueue() {
+	// any number of threads: work that waits (e.g. for a file a guest process serves) must not hold up other work
 	static DarlingServer::WorkQueue<std::function<void()>> queue([](std::function<void()> work) {
 		work();
-	});
+	}, false, nullptr, true);
 	return queue;
 };
 
@@ -1531,6 +1602,7 @@ std::optional<DarlingServer::Message> DarlingServer::Thread::_s2cPerform(Message
 };
 
 std::optional<DarlingServer::Message> DarlingServer::Thread::_s2cPerformPinned(Message&& call, dserver_s2c_msgnum_t expectedReplyNumber, size_t expectedReplySize, int& outErrno, size_t staleMappingLength, bool staleMappingReusable) {
+	// no message is sent while `_rwlock` is held: a send can run a message's failure callback, which takes it
 	std::optional<Message> reply = std::nullopt;
 	bool usingInterrupt = false;
 
@@ -1659,6 +1731,39 @@ std::optional<DarlingServer::Message> DarlingServer::Thread::_s2cPerformPinned(M
 
 	s2cLog.debug() << *this << ": Going to send S2C message" << s2cLog.endLog;
 
+	// a dropped call is never answered, so the wait below would last for ever
+	call.setSendFailureCallback([weakSelf = weak_from_this()](int err) {
+		auto self = weakSelf.lock();
+		if (!self || !self->_s2cPin(true)) {
+			return;
+		}
+		bool wake = false;
+		bool releaseInterrupt = false;
+		{
+			std::unique_lock lock(self->_rwlock);
+			if (self->_s2cCallInFlight && !self->_s2cSendFailed) {
+				self->_s2cSendFailed = true;
+				self->_s2cSendFailedErrno = err;
+				wake = true;
+			} else if (!self->_s2cCallInFlight && self->_s2cStaleReplyPending) {
+				// one S2C call at a time, so the abandoned call this state belongs to is the dropped one; it never
+				// reached the client, so nothing was mapped and nothing is undone
+				releaseInterrupt = self->_s2cStaleReplyUsedInterrupt;
+				self->_s2cStaleReplyPending = false;
+				self->_s2cStaleReplyUsedInterrupt = false;
+				self->_s2cStaleMappingLength = 0;
+				self->_s2cStaleMappingReusable = false;
+			}
+		}
+		if (wake && self->_s2cReplySempahore) {
+			dtape_semaphore_up(self->_s2cReplySempahore);
+		}
+		if (releaseInterrupt) {
+			dtape_semaphore_up(self->_s2cInterruptExitSemaphore);
+		}
+		self->_s2cUnpin();
+	});
+
 	// send the call
 	Server::sharedInstance().sendMessage(std::move(call));
 
@@ -1667,12 +1772,53 @@ std::optional<DarlingServer::Message> DarlingServer::Thread::_s2cPerformPinned(M
 	// if we were woken without one (e.g. for a reply we already took after an interrupted wait).
 	while (true) {
 		bool interrupted = !dtape_semaphore_down_simple(_s2cReplySempahore);
+		std::optional<Message> deferredToSend = std::nullopt;
 
 		std::unique_lock lock(_rwlock);
+
+		// whatever the outcome, the flag must not outlive this call
+		const bool sendFailed = std::exchange(_s2cSendFailed, false);
+		const int sendFailedErrno = std::exchange(_s2cSendFailedErrno, 0);
+
+		// takes the replies that were deferred while this call was in flight; the caller sends it after releasing `_rwlock`
+		auto takeDeferredLocked = [&]() {
+			if (_deferReplyForS2C) {
+				_deferReplyForS2C = false;
+				if (_deferredReply) {
+					deferredToSend = std::move(_deferredReply);
+					_deferredReply = std::nullopt;
+				}
+			}
+		};
 
 		if (_s2cReply) {
 			reply = std::move(_s2cReply);
 			_s2cReply = std::nullopt;
+		} else if (_dead) {
+			// the thread died without answering
+			_s2cCallInFlight = false;
+			takeDeferredLocked();
+			lock.unlock();
+			if (deferredToSend) {
+				Server::sharedInstance().sendMessage(std::move(*deferredToSend));
+			}
+			_s2cFailIfDead(_s2cReplySempahore, true, outErrno);
+			return std::nullopt;
+		} else if (sendFailed) {
+			// a dropped call is never answered, so it must not become a stale reply (the interrupted branch below)
+			outErrno = sendFailedErrno ? sendFailedErrno : EIO;
+			_s2cCallInFlight = false;
+			takeDeferredLocked();
+			lock.unlock();
+			if (deferredToSend) {
+				Server::sharedInstance().sendMessage(std::move(*deferredToSend));
+			}
+			if (usingInterrupt) {
+				// the guest is parked in its S2C signal handler until this is raised; no reply will come to do it
+				dtape_semaphore_up(_s2cInterruptExitSemaphore);
+			}
+			dtape_semaphore_up(_s2cPerformSempahore);
+			return std::nullopt;
 		} else if (interrupted) {
 			// the client has been asked to perform the call (and will still do so), but we're not going to wait for it.
 			// remember that its reply is stale when it arrives, so that it isn't mistaken for the reply to a later call.
@@ -1684,31 +1830,15 @@ std::optional<DarlingServer::Message> DarlingServer::Thread::_s2cPerformPinned(M
 
 			// if we had replies deferred, release them: the client handles the S2C call first (it was sent first),
 			// so it doesn't matter that the reply to the interrupted call is still to come.
-			if (_deferReplyForS2C) {
-				_deferReplyForS2C = false;
-				if (_deferredReply) {
-					Server::sharedInstance().sendMessage(std::move(*_deferredReply));
-					_deferredReply = std::nullopt;
-				}
-			}
+			takeDeferredLocked();
 
 			lock.unlock();
+			if (deferredToSend) {
+				Server::sharedInstance().sendMessage(std::move(*deferredToSend));
+			}
 			s2cLog.debug() << *this << ": S2C reply wait interrupted; reply will be discarded" << s2cLog.endLog;
 			dtape_semaphore_up(_s2cPerformSempahore);
 			return abandonedForInterrupt();
-		} else if (_dead) {
-			// the thread died without answering
-			_s2cCallInFlight = false;
-			if (_deferReplyForS2C) {
-				_deferReplyForS2C = false;
-				if (_deferredReply) {
-					Server::sharedInstance().sendMessage(std::move(*_deferredReply));
-					_deferredReply = std::nullopt;
-				}
-			}
-			lock.unlock();
-			_s2cFailIfDead(_s2cReplySempahore, true, outErrno);
-			return std::nullopt;
 		} else {
 			continue;
 		}
@@ -1716,12 +1846,10 @@ std::optional<DarlingServer::Message> DarlingServer::Thread::_s2cPerformPinned(M
 		_s2cCallInFlight = false;
 
 		// if we had replies deferred, now's the time to send them
-		if (_deferReplyForS2C) {
-			_deferReplyForS2C = false;
-			if (_deferredReply) {
-				Server::sharedInstance().sendMessage(std::move(*_deferredReply));
-				_deferredReply = std::nullopt;
-			}
+		takeDeferredLocked();
+		lock.unlock();
+		if (deferredToSend) {
+			Server::sharedInstance().sendMessage(std::move(*deferredToSend));
 		}
 		break;
 	}
@@ -2080,6 +2208,7 @@ void DarlingServer::Thread::pushCallReply(std::shared_ptr<Call> expectedCall, Me
 		dtape_thread_returning_to_user(_dtapeThread);
 	}
 
+	std::optional<Message> toSend = std::nullopt;
 	std::unique_lock lock(_rwlock);
 
 	if (expectedCall && expectedCall->armingRefused()) {
@@ -2098,6 +2227,8 @@ void DarlingServer::Thread::pushCallReply(std::shared_ptr<Call> expectedCall, Me
 	if (expectedCall && expectedCall->rpcRingReply()) {
 		auto lane = expectedCall->rpcRingReply();
 		// These calls require the client to block signals until completion.
+		// the one send-shaped call left under `_rwlock`: it goes to the lane's ring and socket, not through
+		// `MessageQueue`, so it cannot run a message's failure callback and cannot re-enter this lock
 		if (!_dead && !_interruptedForSignal && !_deferReplyForS2C && lane == _rpcRingLane) {
 			lane->publish(std::move(reply));
 		} else {
@@ -2111,7 +2242,7 @@ void DarlingServer::Thread::pushCallReply(std::shared_ptr<Call> expectedCall, Me
 	} else if (_deferReplyForS2C) {
 		_deferredReply = std::move(reply);
 	} else if (!_dead) {
-		Server::sharedInstance().sendMessage(std::move(reply));
+		toSend = std::move(reply);
 	} else {
 		// x86Sim: nobody waits for it once the thread died with its process; while the process lives the client may
 		// still wait for it (an exec check-in's other threads), and that was silent before
@@ -2122,6 +2253,14 @@ void DarlingServer::Thread::pushCallReply(std::shared_ptr<Call> expectedCall, Me
 		} else {
 			threadLog.debug() << *this << ": dropped the reply to a call of a dead thread" << threadLog.endLog;
 		}
+		return;
+	}
+
+	// not under `_rwlock`: a send can run a message's failure callback, which takes it
+	lock.unlock();
+	// `_dead` was read before the unlock, so re-check it: the client socket of a thread that died in between is gone
+	if (toSend && !isDead()) {
+		Server::sharedInstance().sendMessage(std::move(*toSend));
 	}
 };
 
@@ -2382,6 +2521,61 @@ bool DarlingServer::Thread::fillMachPortChannel(dtape_kqchan_mach_port_t* channe
 bool DarlingServer::Thread::isDead() const {
 	std::shared_lock lock(_rwlock);
 	return _dead;
+};
+
+void DarlingServer::Thread::describeState(std::ostream& out) const {
+	// identity fields never change after construction, so they need no lock
+	out << "thread tid=" << _tid << " nsid=" << _nstid;
+	// a copy, like `process()` returns, so this does not depend on the member's lifetime
+	if (auto process = _process) {
+		out << " pid=" << process->id();
+	}
+
+	// the thread whose lock is held by a stuck microthread is the one this must show, so never wait for it
+	std::shared_lock lock(_rwlock, std::try_to_lock);
+	if (!lock.owns_lock()) {
+		out << ": state unavailable (lock held)";
+		return;
+	}
+
+	// members are read directly: `activeCall()` and `pendingCall()` take `_rwlock` again, and so does anything richer
+	// than `Process::id()` on the process (its own lock may be held by the stuck microthread)
+	auto describeCall = [&](const char* name, const std::shared_ptr<Call>& call) {
+		if (call) {
+			out << " " << name << "=" << Call::callNumberToString(call->number()) << "(" << static_cast<unsigned int>(call->number()) << ")";
+		} else {
+			out << " " << name << "=none";
+		}
+	};
+
+	out << ": dead=" << _dead;
+	describeCall("activeCall", _activeCall);
+	if (_activeCall) {
+		out << " activeCallAgeMs=" << (Server::monotonicNs() - _activeCallSinceNs) / 1000000;
+	}
+	describeCall("pendingCall", _pendingCall);
+	out << " deferReplyForS2C=" << _deferReplyForS2C;
+	out << " deferredReply=" << _deferredReply.has_value();
+	out << " s2cReply=" << _s2cReply.has_value();
+	out << " s2cCallInFlight=" << _s2cCallInFlight;
+	out << " s2cStaleReplyPending=" << _s2cStaleReplyPending;
+	out << " s2cStaleReplyUsedInterrupt=" << _s2cStaleReplyUsedInterrupt;
+	out << " s2cInterruptAbandoned=" << _s2cInterruptAbandoned;
+	out << " s2cPins=" << _s2cPins;
+	out << " interruptedForSignal=" << _interruptedForSignal;
+	out << " interrupts=" << _interrupts.size();
+	if (!_interrupts.empty()) {
+		const auto& top = _interrupts.top();
+		out << " topSignal=" << top.signal;
+		describeCall("interruptedCall", top.interruptedCall);
+		if (top.interruptedCall) {
+			out << " interruptedCallAgeMs=" << (Server::monotonicNs() - top.interruptedCallSinceNs) / 1000000;
+		}
+		out << " topSavedReplies=" << top.savedReplies.size();
+	}
+	out << " pendingSavedReplies=" << _pendingSavedReplies.size();
+	out << " addressEmpty=" << _address.isEmpty();
+	out << " rpcRingLane=" << !!_rpcRingLane;
 };
 
 void DarlingServer::Thread::_dispose() {

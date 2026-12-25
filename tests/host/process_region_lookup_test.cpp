@@ -244,6 +244,7 @@ int main() {
 	// every mapped address is reported as the text of /proc/self/maps lists it
 	bool sameAsText = true;
 	size_t checked = 0;
+	regions = ownRegions(); // (the checks above allocated memory)
 	for (const auto& region: regions) {
 		if (checked++ % 7 != 0) {
 			continue;

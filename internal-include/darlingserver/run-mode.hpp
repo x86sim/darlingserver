@@ -47,6 +47,12 @@ namespace DarlingServer::RunMode {
 		NonRoot,
 	};
 
+	// x86Sim: the mode main() found, and launchd's pid once it runs. Without a PID namespace (NonRoot) a guest's
+	// kill(-1) or killpg would reach the host's processes; Call::SignalContainer sends them to the container's own.
+	void setCurrent(Mode mode, pid_t launchd);
+	Mode current();
+	pid_t launchdPid();
+
 	// Whether the contents of /proc/self/uid_map describe the initial user namespace, which maps every
 	// id to itself. Anything else, or contents that cannot be parsed, is not the initial namespace.
 	bool isInitialUserNamespace(std::string_view uidMap);

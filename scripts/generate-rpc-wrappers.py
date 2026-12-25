@@ -1341,6 +1341,14 @@ calls = [
 		('output', 'uint8_t*', 'uint64_t'),
 		('output_length', 'uint64_t'),
 	], []),
+
+	# x86Sim: kill(-1, ...) (target -1) or killpg (target -pgid) of a process in a container without a PID
+	# namespace (non-root mode): sent to the container's own processes. -ENOSYS in a container with one, where
+	# the kernel's kill() already stays inside. Appended so existing call numbers stay stable.
+	('signal_container', [
+		('target', 'int32_t'),
+		('signal', 'int32_t'),
+	], []),
 ]
 
 ALLOWED_PRIVATE_TYPES = [

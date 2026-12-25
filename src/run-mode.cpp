@@ -36,6 +36,25 @@
 
 namespace DarlingServer::RunMode {
 
+static Mode currentMode = Mode::Root;
+static pid_t currentLaunchd = -1;
+
+void setCurrent(Mode mode, pid_t launchd)
+{
+	currentMode = mode;
+	currentLaunchd = launchd;
+}
+
+Mode current()
+{
+	return currentMode;
+}
+
+pid_t launchdPid()
+{
+	return currentLaunchd;
+}
+
 bool isInitialUserNamespace(std::string_view uidMap) {
 	// the first line of the initial namespace's map reads "0 0 4294967295", with padding
 	size_t eol = uidMap.find('\n');

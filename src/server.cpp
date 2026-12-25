@@ -421,6 +421,10 @@ struct DTapeHooks {
 		}
 	};
 
+	static bool dtape_hook_task_find_used_memory(void* task_context, uintptr_t start, uintptr_t end, uintptr_t* used_start, uintptr_t* used_end) {
+		return static_cast<DarlingServer::Process*>(task_context)->findUsedMemory(start, end, *used_start, *used_end);
+	};
+
 	static bool dtape_hook_task_get_memory_region_info(void* task_context, uintptr_t address, dtape_memory_region_info_t* memory_region_info) {
 		try {
 			toDtapeRegionInfo(static_cast<DarlingServer::Process*>(task_context)->memoryRegionInfo(address), memory_region_info);
@@ -647,6 +651,7 @@ struct DTapeHooks {
 		.task_get_event_counts = dtape_hook_task_get_event_counts,
 		.task_get_memory_region_info = dtape_hook_task_get_memory_region_info,
 		.task_snapshot_memory_regions = dtape_hook_task_snapshot_memory_regions,
+		.task_find_used_memory = dtape_hook_task_find_used_memory,
 		.task_allocate_pages = dtape_hook_task_allocate_pages,
 		.task_free_pages = dtape_hook_task_free_pages,
 		.task_map_file = dtape_hook_task_map_file,

@@ -76,6 +76,10 @@ typedef bool (*dtape_hook_task_get_memory_region_info_f)(void* task_context, uin
 // through PROCMAP_QUERY) or when the mappings could not be read in order: the caller then asks
 // task_get_memory_region_info for each address
 typedef bool (*dtape_hook_task_snapshot_memory_regions_f)(void* task_context, dtape_memory_region_info_t** out_regions, size_t* out_count);
+// x86Sim: the first run of pages in [start, end) that the task ever used, for private anonymous memory: every page outside of the
+// runs is untouched, reads as zeros and has no memory yet (reading it would give it some). `*used_start` is `end` when there
+// is none. Returns false when the kernel does not say
+typedef bool (*dtape_hook_task_find_used_memory_f)(void* task_context, uintptr_t start, uintptr_t end, uintptr_t* used_start, uintptr_t* used_end);
 typedef uintptr_t (*dtape_hook_task_allocate_pages_f)(void* task_context, size_t page_count, int protection, uintptr_t address_hint, dtape_memory_flags_t flags);
 typedef int (*dtape_hook_task_free_pages_f)(void* task_context, uintptr_t address, size_t page_count);
 typedef uintptr_t (*dtape_hook_task_map_file_f)(void* task_context, int fd, size_t page_count, int protection, uintptr_t address_hint, size_t page_offset, dtape_memory_flags_t flags);
@@ -159,6 +163,7 @@ typedef struct dtape_hooks {
 	dtape_hook_task_get_event_counts_f task_get_event_counts;
 	dtape_hook_task_get_memory_region_info_f task_get_memory_region_info;
 	dtape_hook_task_snapshot_memory_regions_f task_snapshot_memory_regions;
+	dtape_hook_task_find_used_memory_f task_find_used_memory;
 	dtape_hook_task_allocate_pages_f task_allocate_pages;
 	dtape_hook_task_free_pages_f task_free_pages;
 	dtape_hook_task_map_file_f task_map_file;

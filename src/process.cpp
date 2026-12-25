@@ -41,6 +41,7 @@
 #include <sys/ioctl.h>
 #include <fcntl.h>
 #include <linux/fs.h>
+#include <array> // x86Sim
 #include <atomic>
 #include <algorithm>
 #include <string>
@@ -1899,6 +1900,46 @@ uintptr_t DarlingServer::Process::getNextRegion(uintptr_t address) const {
 	});
 
 	return *next;
+};
+
+bool DarlingServer::Process::findUsedMemory(uintptr_t start, uintptr_t end, uintptr_t& usedStart, uintptr_t& usedEnd) const {
+	constexpr uint64_t presentOrSwapped = 3ULL << 62;
+	constexpr uintptr_t maxGap = 64;
+	const uintptr_t pageSize = sysconf(_SC_PAGESIZE);
+	const uintptr_t endPage = (end + pageSize - 1) / pageSize;
+	std::array<uint64_t, 512> entries;
+	uintptr_t firstUsed = endPage;
+	uintptr_t afterUsed = endPage;
+
+	int fd = open(("/proc/" + std::to_string(id()) + "/pagemap").c_str(), O_RDONLY | O_CLOEXEC);
+	if (fd < 0) {
+		return false;
+	}
+	for (uintptr_t page = start / pageSize; page < endPage && (firstUsed == endPage || page - afterUsed < maxGap);) {
+		const size_t wanted = std::min<uintptr_t>(entries.size(), endPage - page) * sizeof(uint64_t);
+		const ssize_t got = pread(fd, entries.data(), wanted, page * sizeof(uint64_t));
+		if (got <= 0 || got % sizeof(uint64_t) != 0) {
+			close(fd);
+			return false;
+		}
+		for (size_t i = 0; i < got / sizeof(uint64_t); ++i, ++page) {
+			if (!(entries[i] & presentOrSwapped)) {
+				if (firstUsed != endPage && page - afterUsed >= maxGap) {
+					break;
+				}
+			} else {
+				if (firstUsed == endPage) {
+					firstUsed = page;
+				}
+				afterUsed = page + 1;
+			}
+		}
+	}
+	close(fd);
+
+	usedStart = std::max(start, std::min(end, firstUsed * pageSize));
+	usedEnd = std::min(end, afterUsed * pageSize);
+	return true;
 };
 
 void DarlingServer::Process::notifyDead() {

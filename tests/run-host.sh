@@ -54,6 +54,9 @@
 #   shared_entry_prune  includes dtape_map_prune_shared_entries() and the checks it calls cut out of
 #              <source-root>/duct-tape/src/memory.c (tests/host/shared-entry-prune-inc.sh), built as C against a stand-in
 #              map, lock and hooks; checks that the mappings are read once, without the entry lock held.
+#   memory_entry_fill  includes x86sim_fill_memfd() cut out of <source-root>/duct-tape/src/memory.c and
+#              Process::findUsedMemory() cut out of <source-root>/src/process.cpp (tests/host/extract-static.sh); checks
+#              the copy of a region and that pages the process never used are not read.
 #   voucher_ledger  includes thread_replace_voucher() and what uses it cut out of <source-root>/duct-tape/src/thread.c
 #              (tests/host/extract-static.sh); checks that the old voucher's ledger is billed before the voucher goes.
 #   kqchan_send_stall  includes Kqchan::setup() and the send methods cut out of <source-root>/src/kqchan.cpp
@@ -211,6 +214,12 @@ case $test in
 		$cc -std=gnu11 -g -O0 -fsanitize=${SANITIZE:-address,undefined} -fno-sanitize-recover=undefined -Wall -Wno-attributes \
 			-I"$root/duct-tape/include" -I"$root/duct-tape/xnu/libkern" -DSHARED_ENTRY_PRUNE_INC="\"$work/shared_entry_prune.inc\"" \
 			-o "$work/t" "$here/host/${test}_test.c"
+		;;
+	memory_entry_fill)
+		"$here/host/extract-static.sh" "$root/duct-tape/src/memory.c" x86sim_zero_page x86sim_fill_memfd > "$work/memory_entry_fill.inc"
+		"$here/host/extract-static.sh" "$root/src/process.cpp" DarlingServer::Process::findUsedMemory > "$work/find_used.inc"
+		$cc -std=gnu11 -g -O1 -Wall -DMEMORY_ENTRY_FILL_INC="\"$work/memory_entry_fill.inc\"" -c -o "$work/fill.o" "$here/host/memory_entry_fill.c"
+		$cxx -std=c++17 -g -O1 -Wall -Wextra -DFIND_USED_INC="\"$work/find_used.inc\"" -o "$work/t" "$here/host/${test}_test.cpp" "$work/fill.o"
 		;;
 	voucher_ledger)
 		"$here/host/extract-static.sh" "$root/duct-tape/src/thread.c" bank_swap_thread_bank_ledger thread_replace_voucher \

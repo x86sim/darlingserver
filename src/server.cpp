@@ -815,6 +815,60 @@ uint64_t DarlingServer::Server::unroutableDropCount() {
 	#define DSERVER_SPIN_US_DEFAULT 20
 #endif
 
+// the gap that enters the moving average is capped at this many spin windows, so one long pause does not keep the
+// server from looking for long once calls come close together again
+static constexpr uint64_t spinGapCapWindows = 4;
+// how many looks in a row may find no call before the server stops looking
+static constexpr unsigned int spinMissLimit = 8;
+// how many calls in a row must come within the spin window before a server that stopped looking starts again
+static constexpr unsigned int spinCloseCallsToResume = 4;
+
+// a hint to the CPU that this is a spin-wait loop (gives a sibling hardware thread most of the core)
+static inline void spinHint() {
+#if defined(__x86_64__) || defined(__i386__)
+	__builtin_ia32_pause();
+#elif defined(__aarch64__)
+	__asm__ __volatile__("yield");
+#endif
+};
+
+// the calls that came in at _callArrivalNs were handled: whether to look for the next one (see _spinNs)
+void DarlingServer::Server::_noteCallForSpin() {
+	const uint64_t arrivalNs = _callArrivalNs;
+	_callArrivalNs = 0;
+
+	if (_spinAlways) {
+		_lastCallNs = arrivalNs;
+		_spinArmed = true;
+		return;
+	}
+
+	const uint64_t gap = arrivalNs - _lastCallNs;
+	const uint64_t cap = _spinNs * spinGapCapWindows;
+
+	// moving average with a weight of 1/4 for the newest gap
+	_gapAverageNs = _gapAverageNs - _gapAverageNs / 4 + std::min(gap, cap) / 4;
+
+	if (_spinArmed) {
+		// this call came while the server was looking for it
+		_spinMisses = 0;
+	}
+
+	if (gap >= _spinNs) {
+		_closeCalls = 0;
+	} else if (_closeCalls < spinCloseCallsToResume) {
+		++_closeCalls;
+	}
+
+	if (_spinBackedOff && _closeCalls >= spinCloseCallsToResume) {
+		_spinBackedOff = false;
+		_spinMisses = 0;
+	}
+
+	_lastCallNs = monotonicNs();
+	_spinArmed = !_spinBackedOff && _gapAverageNs < _spinNs;
+};
+
 // a monitor's callback that throws (a kqchan socket's short message, an unknown number, a thread that has gone) would
 // leave the main loop and end the server: the monitor is dropped instead
 void DarlingServer::Server::_dropMonitorThatThrew(std::shared_ptr<Monitor> monitor, const char* what) {
@@ -863,9 +917,12 @@ void DarlingServer::Server::start() {
 			unsigned long v = strtoul(spin, &end, 10);
 			if (end && *end == '\0' && v <= 1000) {
 				us = v;
+				_spinAlways = true;
 			}
 		}
 		_spinNs = us * 1000;
+		// no calls yet: start as after a long pause
+		_gapAverageNs = _spinNs * spinGapCapWindows;
 	}
 
 	Thread::interruptDisable();
@@ -887,11 +944,11 @@ void DarlingServer::Server::start() {
 		}
 
 		if (_canRead) {
+			const uint64_t arrivalNs = _spinNs ? monotonicNs() : 0;
 			_canRead = _inbox.receiveMany(_listenerSocket);
 
-			bool gotCall = false;
 			while (auto msg = _inbox.pop()) {
-				gotCall = true;
+				_callArrivalNs = arrivalNs;
 				// TODO: this could be done concurrently
 				auto senderPid = msg->pid();
 				std::shared_ptr<DarlingServer::Call> call;
@@ -905,15 +962,16 @@ void DarlingServer::Server::start() {
 					scheduleThread(call->thread()); // x86Sim: once at most (willi/darlingserver#13)
 				}
 			}
-			if (gotCall && _spinNs) {
-				_lastCallNs = monotonicNs();
-			}
 		}
 
 		// x86Sim: inline mode: run the microthreads the messages (and the last wakeup's timers and monitors) made
 		// runnable, here on the epoll thread. Their replies leave from here directly (sendMessage).
 		if (_workQueue.isInline()) {
 			_workQueue.drain();
+		}
+
+		if (_callArrivalNs) {
+			_noteCallForSpin();
 		}
 
 		if (_canWrite) {
@@ -950,8 +1008,19 @@ void DarlingServer::Server::start() {
 
 		struct epoll_event events[16];
 
-		// x86Sim: right after a call, look again without sleeping (see _spinNs)
-		const bool spinning = _spinNs && (monotonicNs() - _lastCallNs) < _spinNs;
+		// right after a call that came close to the previous ones, look for the next one without sleeping (see _spinNs)
+		bool spinning = false;
+		if (_spinArmed) {
+			if (monotonicNs() - _lastCallNs < _spinNs) {
+				spinning = true;
+			} else {
+				// the window passed without a call
+				_spinArmed = false;
+				if (++_spinMisses >= spinMissLimit) {
+					_spinBackedOff = true;
+				}
+			}
+		}
 
 		// While the main loop believes the socket is full it waits for an EPOLLOUT edge, which is not promised after
 		// ENOBUFS or ENOMEM, and can be missed when another thread sends the queued replies and the loop is left with
@@ -976,13 +1045,11 @@ void DarlingServer::Server::start() {
 		}
 
 		if (ret == 0 && spinning) {
-			// about 0.4 us between looks: fewer syscalls, and the core's other hardware thread (often the client that
-			// will call next) keeps most of its time
-#if defined(__x86_64__) || defined(__i386__)
+			// about 0.4 us between looks on x86: fewer syscalls, and the core's other hardware thread (often the client
+			// that will call next) keeps most of its time
 			for (int i = 0; i < 32; i++) {
-				__builtin_ia32_pause();
+				spinHint();
 			}
-#endif
 			continue;
 		}
 
@@ -1136,10 +1203,10 @@ void DarlingServer::Server::_worker(std::shared_ptr<Thread> thread) {
 
 // a call that came through a shared-memory RPC lane (call.cpp)
 void DarlingServer::Server::dispatchRingCall(std::shared_ptr<Thread> thread) {
-	scheduleThread(std::move(thread));
 	if (_spinNs) {
-		_lastCallNs = monotonicNs(); // x86Sim: as the main loop does for a socket call
+		_callArrivalNs = monotonicNs(); // as the main loop does for a socket call
 	}
+	scheduleThread(std::move(thread));
 }
 
 // x86Sim (willi/darlingserver#13): a thread is on the work queue once at most, as XNU's thread_setrun() puts a thread

@@ -55,12 +55,24 @@ namespace DarlingServer {
 		// x86Sim: what the eventfd is armed with now, and whether it fired since (the loop re-arms only then)
 		uint32_t _wakeupEvents = 0;
 		bool _wakeupFired = true;
-		// x86Sim: the main loop looks for work without sleeping (epoll_wait with a zero timeout) for _spinNs after the
-		// last call came in, as the next call of a busy client mostly comes within a few microseconds: sleeping and being
-		// woken for it cost about 2 us of a ~5 us call. Default 20 us (about 0.5-1% of a core on an idle phone);
-		// DSERVER_SPIN_US in darlingserver's environment sets it (0: always sleep, as before).
+		// After a call, the main loop can look for more work without sleeping (epoll_wait with a zero timeout) for
+		// up to _spinNs, as the next call of a busy client often comes within a few microseconds and sleeping and being
+		// woken for it costs about as much as the call itself. By default (20 us) it does so only while calls come close
+		// together: when the moving average of the gaps between calls (_gapAverageNs) is below _spinNs. It stops looking
+		// (_spinBackedOff) after several looks in a row found no call, and starts again once several calls in a row
+		// came within _spinNs of each other. DSERVER_SPIN_US in darlingserver's environment makes it look for that long
+		// after every call instead (_spinAlways); 0: always sleep.
 		uint64_t _spinNs = 0;
+		bool _spinAlways = false;
+		uint64_t _callArrivalNs = 0; // when the calls of this turn of the main loop came in; 0: none did
 		uint64_t _lastCallNs = 0;
+		uint64_t _gapAverageNs = 0;
+		bool _spinArmed = false;
+		bool _spinBackedOff = false;
+		unsigned int _spinMisses = 0;
+		unsigned int _closeCalls = 0;
+
+		void _noteCallForSpin();
 
 		uint64_t _startNs = 0;
 		// set by the SIGUSR1 handler (see `requestStateDump`), acted on by the main loop; the eventfd is written

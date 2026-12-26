@@ -137,7 +137,6 @@ dtape_thread_t* dtape_thread_create(dtape_task_t* task, uint64_t nsid, void* con
 	thread->pending_receive_kmsg = NULL;
 	thread->pending_receive_object = NULL;
 	thread->pending_receive_seqno = 0;
-	thread->bank_cpu_sample_valid = false;
 	thread->sq_local_wait = false;
 	thread->sq_local_wait_result = false;
 	thread->name = NULL;
@@ -2776,34 +2775,19 @@ static void thread_replace_voucher(thread_t thread, ipc_voucher_t voucher, mach_
 	thread->ith_voucher = voucher;
 	thread->ith_voucher_name = name;
 	thread_mtx_unlock(thread);
-	// this bills the old voucher's ledger, which only that voucher keeps alive
+	// before the release: only the old voucher keeps the ledger alive that the thread points at until here
 	bank_swap_thread_bank_ledger(thread, ledger);
 	ipc_voucher_release(old_voucher);
 }
 
+// XNU also bills the old ledger for the CPU time the thread used since the last swap. Here no program can see a bill
+// (XNU's readers, bsd_kern.c, coalition.c and task.c, are not in this build; bank.c adds it to ledgers of tasks that
+// nothing reads), and asking Linux for a thread's time took 15 to 19 us at every change of voucher. A future reader needs
+// the billing back, before the swap: only the old voucher keeps the old ledger alive.
 void bank_swap_thread_bank_ledger(thread_t thread, ledger_t new_ledger) {
-	if (thread->t_bankledger == new_ledger) {
-		return;
-	}
-
-	dtape_thread_t* dtape_thread = dtape_thread_for_xnu_thread(thread);
-	uint64_t user_ns, system_ns;
-	char name[1];
-	bool sampled = dtape_hooks->thread_get_stats(dtape_thread->context, name, sizeof(name), &user_ns, &system_ns);
-	uint64_t elapsed = sampled ? user_ns + system_ns : 0;
-
 	thread_lock(thread);
-	ledger_t old_ledger = thread->t_bankledger;
-	uint64_t previous = thread->t_deduct_bank_ledger_time;
-	bool bill = old_ledger != LEDGER_NULL && sampled && dtape_thread->bank_cpu_sample_valid && elapsed >= previous;
 	thread->t_bankledger = new_ledger;
-	thread->t_deduct_bank_ledger_time = elapsed;
-	dtape_thread->bank_cpu_sample_valid = sampled;
 	thread_unlock(thread);
-
-	if (bill) {
-		ledger_credit_nocheck(old_ledger, bank_ledgers.cpu_time, elapsed - previous);
-	}
 }
 
 kern_return_t thread_set_mach_voucher(thread_t thread, ipc_voucher_t voucher) {

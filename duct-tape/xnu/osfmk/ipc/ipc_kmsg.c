@@ -2017,7 +2017,20 @@ ipc_kmsg_get(
 	mach_msg_size_t                 msg_and_trailer_size;
 	ipc_kmsg_t                      kmsg;
 	mach_msg_max_trailer_t          *trailer;
+#ifdef __DARLING__
+	/*
+	 * Each copyin is a system call into the sender's memory, so the first one also takes what fits here of the
+	 * body: most messages need no other.
+	 */
+	struct {
+		mach_msg_legacy_header_t    header;
+		mach_msg_body_t             body;
+		char                        more[2048 - sizeof(mach_msg_legacy_base_t)];
+	} legacy_base;
+	mach_msg_size_t             body_copied, body_left;
+#else
 	mach_msg_legacy_base_t      legacy_base;
+#endif /* __DARLING__ */
 	mach_msg_size_t             len_copied;
 	legacy_base.body.msgh_descriptor_count = 0;
 
@@ -2029,11 +2042,15 @@ ipc_kmsg_get(
 		return MACH_SEND_TOO_LARGE;
 	}
 
+#ifdef __DARLING__
+	len_copied = MIN(size, (mach_msg_size_t)sizeof(legacy_base));
+#else
 	if (size == sizeof(mach_msg_legacy_header_t)) {
 		len_copied = sizeof(mach_msg_legacy_header_t);
 	} else {
 		len_copied = sizeof(mach_msg_legacy_base_t);
 	}
+#endif /* __DARLING__ */
 
 	if (copyinmsg(msg_addr, (char *)&legacy_base, len_copied)) {
 		return MACH_SEND_INVALID_DATA;
@@ -2089,7 +2106,14 @@ ipc_kmsg_get(
 	    kmsg->ikm_header->msgh_voucher_port,
 	    kmsg->ikm_header->msgh_id);
 
+#ifdef __DARLING__
+	body_copied = len_copied - (mach_msg_size_t)sizeof(legacy_base.header);
+	body_left = size - (mach_msg_size_t)sizeof(mach_msg_header_t) - body_copied;
+	memcpy(kmsg->ikm_header + 1, &legacy_base.body, body_copied);
+	if (body_left != 0 && copyinmsg(msg_addr + body_copied, (char *)(kmsg->ikm_header + 1) + body_copied, body_left)) {
+#else
 	if (copyinmsg(msg_addr, (char *)(kmsg->ikm_header + 1), size - (mach_msg_size_t)sizeof(mach_msg_header_t))) {
+#endif /* __DARLING__ */
 		ipc_kmsg_free(kmsg);
 		return MACH_SEND_INVALID_DATA;
 	}

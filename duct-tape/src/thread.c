@@ -134,9 +134,7 @@ dtape_thread_t* dtape_thread_create(dtape_task_t* task, uint64_t nsid, void* con
 	thread->receive_restart_allowed = false;
 	thread->client_frees_ool = false;
 	thread->ool_copied_in = false;
-	thread->pending_receive_kmsg = NULL;
-	thread->pending_receive_object = NULL;
-	thread->pending_receive_seqno = 0;
+	thread->held_receives = NULL;
 	thread->sq_local_wait = false;
 	thread->sq_local_wait_result = false;
 	thread->name = NULL;
@@ -213,7 +211,7 @@ void dtape_thread_destroy(dtape_thread_t* thread) {
 
 	dtape_psynch_thread_destroy(thread);
 	dtape_thread_release_kept_descriptor(thread);
-	dtape_thread_abandon_pending_receive(thread);
+	dtape_thread_abandon_held_receives(thread);
 	dtape_work_interval_thread_dispose(&thread->xnu_thread);
 
 	// this next section uses code adapted from XNU's thread_deallocate_complete() in osfmk/kern/thread.c
@@ -2192,6 +2190,19 @@ thread_get_state_internal(
 		}
 	}
 	return KERN_FAILURE;
+}
+
+// How much room thread_get_state() needs for the state of a flavor. _MachineStateCount has the sizes of the host's
+// flavors. The flavors of a program that runs under an emulator have other sizes; the biggest state is enough for each
+// of them, and thread_get_state() returns the real size.
+mach_msg_type_number_t dtape_thread_state_count(thread_t thread, int flavor) {
+	const dserver_rpc_architecture_t architecture = dtape_task_for_xnu_task(thread->task)->architecture;
+#if __x86_64__ || __i386__
+	const bool native = architecture == dserver_rpc_architecture_x86_64 || architecture == dserver_rpc_architecture_i386;
+#else
+	const bool native = architecture == dserver_rpc_architecture_arm64;
+#endif
+	return native ? _MachineStateCount[flavor] : THREAD_STATE_MAX;
 }
 
 kern_return_t

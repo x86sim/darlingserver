@@ -78,6 +78,10 @@
 
 #include <kern/ipc_tt.h>
 #include <kern/task.h>
+#ifdef __DARLING__
+#include <kern/task_ident.h>
+#include <darlingserver/duct-tape/thread.h>
+#endif // __DARLING__
 #include <kern/thread.h>
 #include <kern/processor.h>
 #include <kern/sched.h>
@@ -277,7 +281,7 @@ exception_deliver(
 		thread_state_data_t state;
 
 		c_thr_exc_raise_state++;
-		state_cnt = _MachineStateCount[flavor];
+		state_cnt = dtape_thread_state_count(thread, flavor);
 		kr = thread_getstatus_to_user(thread, flavor,
 		    (thread_state_t)state,
 		    &state_cnt);
@@ -336,7 +340,7 @@ exception_deliver(
 		thread_state_data_t state;
 
 		c_thr_exc_raise_state_id++;
-		state_cnt = _MachineStateCount[flavor];
+		state_cnt = dtape_thread_state_count(thread, flavor);
 		kr = thread_getstatus_to_user(thread, flavor,
 		    (thread_state_t)state,
 		    &state_cnt);

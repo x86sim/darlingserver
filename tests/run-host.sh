@@ -58,7 +58,7 @@
 #              Process::findUsedMemory() cut out of <source-root>/src/process.cpp (tests/host/extract-static.sh); checks
 #              the copy of a region and that pages the process never used are not read.
 #   voucher_ledger  includes thread_replace_voucher() and what uses it cut out of <source-root>/duct-tape/src/thread.c
-#              (tests/host/extract-static.sh); checks that the old voucher's ledger is billed before the voucher goes.
+#              (tests/host/extract-static.sh); checks that the thread leaves the old voucher's ledger before the voucher goes.
 #   kqchan_send_stall  includes Kqchan::setup() and the send methods cut out of <source-root>/src/kqchan.cpp
 #              (tests/host/kqchan-send-inc.sh) with the real <source-root>/src/message.cpp and the monitor registry
 #              from src/server.cpp; sendmmsg() fails with ENOBUFS and ENOMEM on request, and a native epoll loop dispatches monitors.

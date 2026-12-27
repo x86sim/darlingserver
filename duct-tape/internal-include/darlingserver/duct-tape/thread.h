@@ -121,7 +121,7 @@ struct dtape_thread {
 	// copyout starts (see dtape_kmsg_reserve_out_of_line()) and taken by the copyout instead of mapping new ones
 	struct dtape_reserved_region* reserved_regions;
 	size_t reserved_region_count;
-	// set by mach_msg_overwrite_trap() for a receive-only call; consumed by mach_msg_receive_results(),
+	// set by mach_msg_overwrite_trap() for its receive; consumed by mach_msg_receive_results(),
 	// which may then have the call restarted (see there)
 	bool receive_restart_allowed;
 	// Active Mach message vector receive. A vector with only the message
@@ -133,11 +133,9 @@ struct dtape_thread {
 		uint32_t capacity;
 		uint32_t required;
 	} receive_auxiliary;
-	// a message this thread had already dequeued when mapping its out-of-line memory was interrupted by a signal.
-	// the restarted receive on the same port or port set (`pending_receive_object`, referenced) gets it
-	struct ipc_kmsg* pending_receive_kmsg;
-	struct ipc_object* pending_receive_object;
-	mach_port_seqno_t pending_receive_seqno;
+	// messages this thread had already taken when a signal interrupted mapping their out-of-line memory, newest first.
+	// the repeated receive gets its message back (see mach_msg_overwrite_trap())
+	struct dtape_held_receive* held_receives;
 	// set for a receive the task waits for itself when the port's shared queue is empty (mach_msg_sq_receive);
 	// dtape_sq_mqueue_receive() then sets `sq_local_wait_result` instead of leaving the mode
 	bool sq_local_wait;
@@ -211,6 +209,9 @@ struct dtape_thread {
 // reserved bits, dr4 and dr5). is64: for a 64-bit task. Returns false for a state XNU refuses.
 bool dtape_debug_state_validate(uint64_t dr[8], bool is64);
 
+// how much room thread_get_state() needs for the state of a flavor of this thread
+mach_msg_type_number_t dtape_thread_state_count(thread_t thread, int flavor);
+
 // Sets a thread's debug state, arming the breakpoints it enables. The state must have been validated.
 kern_return_t dtape_thread_set_debug_state(dtape_thread_t* thread, const uint64_t dr[8]);
 
@@ -246,7 +247,9 @@ static dtape_task_t* dtape_task_for_thread(dtape_thread_t* thread) {
 	return dtape_task_for_xnu_task(thread->xnu_thread.task);
 };
 
-// gives up the message held for a restarted receive (if any) of a thread that is going away
-void dtape_thread_abandon_pending_receive(dtape_thread_t* thread);
+// gives up the messages held for receives of a thread that is going away
+void dtape_thread_abandon_held_receives(dtape_thread_t* thread);
+// the map is about to be destroyed: forgets the regions in it that belonged to messages its threads gave up
+void dtape_map_forget_abandoned_receives(vm_map_t map);
 
 #endif // _DARLINGSERVER_DUCT_TAPE_THREAD_H_

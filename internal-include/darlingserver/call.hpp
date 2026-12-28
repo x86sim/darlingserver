@@ -61,6 +61,7 @@ namespace DarlingServer {
 		// A Call rejected in setPendingCall never entered a thread slot; its -EAGAIN reply must not deactivate one.
 		bool _armingRefused = false;
 		uint32_t _rpcRingOffer = 0;
+		std::optional<uint32_t> _selfVoucher; // the voucher the thread set since its last call (DSERVER_CALL_SELF_VOUCHER_FLAG)
 		std::shared_ptr<RpcRingLane> _rpcRingReply;
 
 		// under the target's code signing policy, whether `tracer` may trace `target`; 0, EPERM or EBUSY

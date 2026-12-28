@@ -942,7 +942,18 @@ void dtape_sq_name_ended(ipc_space_t space, mach_port_name_t name)
 	dtape_sq_region_t* region = space->is_task == TASK_NULL ? NULL :
 		__atomic_load_n(&dtape_task_for_xnu_task(space->is_task)->sq_region, __ATOMIC_ACQUIRE);
 	if (region) {
+		uint32_t ended = name;
+		__atomic_compare_exchange_n(dsq_voucher_name(&region->view, name), &ended, 0, false, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED);
 		__atomic_fetch_add(dsq_name_ended(&region->view, name), 1, __ATOMIC_RELEASE);
+	}
+}
+
+void dtape_sq_voucher_named(ipc_space_t space, mach_port_name_t name)
+{
+	dtape_sq_region_t* region = space->is_task == TASK_NULL ? NULL :
+		__atomic_load_n(&dtape_task_for_xnu_task(space->is_task)->sq_region, __ATOMIC_ACQUIRE);
+	if (region) {
+		__atomic_store_n(dsq_voucher_name(&region->view, name), name, __ATOMIC_RELEASE);
 	}
 }
 

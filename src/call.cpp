@@ -136,6 +136,19 @@ std::shared_ptr<DarlingServer::Call> DarlingServer::Call::callFromMessage(Messag
 
 	dserver_rpc_callhdr_t* header = reinterpret_cast<dserver_rpc_callhdr_t*>(requestMessage.data().data());
 	std::shared_ptr<Call> result = nullptr;
+
+	std::optional<uint32_t> selfVoucher;
+	if ((header->number & (DSERVER_CALL_UNMANAGED_FLAG | DSERVER_CALL_SELF_VOUCHER_FLAG)) == DSERVER_CALL_SELF_VOUCHER_FLAG) {
+		auto& data = requestMessage.data();
+		if (data.size() < sizeof(dserver_rpc_callhdr_t) + sizeof(uint32_t)) {
+			throw std::invalid_argument("Message buffer was too small for the thread's voucher");
+		}
+		memcpy(&selfVoucher.emplace(), data.data() + data.size() - sizeof(uint32_t), sizeof(uint32_t));
+		data.resize(data.size() - sizeof(uint32_t));
+		header = reinterpret_cast<dserver_rpc_callhdr_t*>(data.data());
+		header->number = static_cast<dserver_callnum_t>(header->number & ~DSERVER_CALL_SELF_VOUCHER_FLAG);
+	}
+
 	x86sim_rpcstats_tick(header->number);
 	std::shared_ptr<Process> process = nullptr;
 	std::shared_ptr<Thread> thread = nullptr;
@@ -394,6 +407,7 @@ std::shared_ptr<DarlingServer::Call> DarlingServer::Call::callFromMessage(Messag
 	}
 
 	result->_rpcRingOffer = rpcRingOffer;
+	result->_selfVoucher = selfVoucher;
 
 	if (thread) {
 		// x86Sim (willi/darlingserver#13): a call queued behind the pending one is scheduled when that one is done

@@ -200,6 +200,7 @@ namespace DarlingServer {
 
 	struct Call {
 		uint32_t _rpcRingOffer = 0;
+		std::optional<uint32_t> _selfVoucher;
 		enum class Number { InterruptEnter, Other };
 		virtual ~Call() = default;
 		bool _madeByMldr = false;

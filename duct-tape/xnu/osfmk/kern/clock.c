@@ -574,12 +574,39 @@ get_scaled_time(uint64_t now)
 	return scale_delta(delta, clock_calend.tick_scale_x, clock_calend.s_scale_ns, clock_calend.s_adj_nsx);
 }
 
+#ifdef __DARLING__
+/*
+ * The calendar is the host's. Nothing sets clock_calend and ticks_per_sec here (clock_config() and
+ * clock_initialize_calendar(), which reads the platform's clock, don't run), so get_scaled_time() would divide by zero.
+ */
+#define HOST_CLOCK_REALTIME 0
+struct host_timespec { long tv_sec, tv_nsec; };
+extern int clock_gettime(int clk_id, struct host_timespec *tp);
+
+static void
+host_calendar_nanotime(clock_sec_t *secs, clock_nsec_t *nanosecs, uint64_t *abstime)
+{
+	struct host_timespec ts;
+
+	clock_gettime(HOST_CLOCK_REALTIME, &ts);
+	*secs = (clock_sec_t)ts.tv_sec;
+	*nanosecs = (clock_nsec_t)ts.tv_nsec;
+	if (abstime) {
+		*abstime = mach_absolute_time();
+	}
+}
+#endif // __DARLING__
+
 static void
 clock_get_calendar_absolute_and_microtime_locked(
 	clock_sec_t             *secs,
 	clock_usec_t            *microsecs,
 	uint64_t                *abstime)
 {
+#ifdef __DARLING__
+	host_calendar_nanotime(secs, microsecs, abstime);
+	*microsecs /= NSEC_PER_USEC;
+#else
 	uint64_t now;
 	struct bintime bt;
 
@@ -591,6 +618,7 @@ clock_get_calendar_absolute_and_microtime_locked(
 	bt = get_scaled_time(now);
 	bintime_add(&bt, &clock_calend.bintime);
 	bintime2usclock(&bt, secs, microsecs);
+#endif // __DARLING__
 }
 
 static void
@@ -599,6 +627,9 @@ clock_get_calendar_absolute_and_nanotime_locked(
 	clock_usec_t            *nanosecs,
 	uint64_t                *abstime)
 {
+#ifdef __DARLING__
+	host_calendar_nanotime(secs, nanosecs, abstime);
+#else
 	uint64_t now;
 	struct bintime bt;
 
@@ -610,6 +641,7 @@ clock_get_calendar_absolute_and_nanotime_locked(
 	bt = get_scaled_time(now);
 	bintime_add(&bt, &clock_calend.bintime);
 	bintime2nsclock(&bt, secs, nanosecs);
+#endif // __DARLING__
 }
 
 /*

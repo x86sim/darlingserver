@@ -83,7 +83,7 @@ struct Call {
 	int reply = -1;
 	Number number() const { return kind; }
 	void processCall() { body(); }
-	std::optional<uint32_t> _selfVoucher;
+	std::optional<uint32_t> selfVoucher() const { return std::nullopt; }
 	bool isXNUTrap() const { return true; }
 	bool isBSDTrap() const { return false; }
 	void sendBSDReply(int, unsigned) { std::abort(); }

@@ -82,6 +82,7 @@ namespace DarlingServer {
 		virtual Number number() const = 0;
 		// x86Sim (willi/darlingserver#14): mldr's checkin or thread-exit checkout, not libsystem's (fork child, exec)
 		bool madeByMldr() const { return _madeByMldr; };
+		std::optional<uint32_t> selfVoucher() const { return _selfVoucher; };
 		std::shared_ptr<Thread> thread() const;
 
 		virtual void processCall() = 0;

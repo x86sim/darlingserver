@@ -146,7 +146,7 @@ std::shared_ptr<DarlingServer::Call> DarlingServer::Call::callFromMessage(Messag
 		memcpy(&selfVoucher.emplace(), data.data() + data.size() - sizeof(uint32_t), sizeof(uint32_t));
 		data.resize(data.size() - sizeof(uint32_t));
 		header = reinterpret_cast<dserver_rpc_callhdr_t*>(data.data());
-		header->number = static_cast<dserver_callnum_t>(header->number & ~DSERVER_CALL_SELF_VOUCHER_FLAG);
+		header->number = static_cast<decltype(header->number)>(header->number & ~DSERVER_CALL_SELF_VOUCHER_FLAG);
 	}
 
 	x86sim_rpcstats_tick(header->number);

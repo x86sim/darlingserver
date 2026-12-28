@@ -1,0 +1,304 @@
+std::shared_ptr<DarlingServer::Call> DarlingServer::Call::callFromMessage(Message&& requestMessage) {
+	if (requestMessage.data().size() < sizeof(dserver_rpc_callhdr_t)) {
+		throw std::invalid_argument("Message buffer was too small for call header");
+	}
+
+	dserver_rpc_callhdr_t* header = reinterpret_cast<dserver_rpc_callhdr_t*>(requestMessage.data().data());
+	std::shared_ptr<Call> result = nullptr;
+
+	std::optional<uint32_t> selfVoucher;
+	if ((header->number & (DSERVER_CALL_UNMANAGED_FLAG | DSERVER_CALL_SELF_VOUCHER_FLAG)) == DSERVER_CALL_SELF_VOUCHER_FLAG) {
+		auto& data = requestMessage.data();
+		if (data.size() < sizeof(dserver_rpc_callhdr_t) + sizeof(uint32_t)) {
+			throw std::invalid_argument("Message buffer was too small for the thread's voucher");
+		}
+		memcpy(&selfVoucher.emplace(), data.data() + data.size() - sizeof(uint32_t), sizeof(uint32_t));
+		data.resize(data.size() - sizeof(uint32_t));
+		header = reinterpret_cast<dserver_rpc_callhdr_t*>(data.data());
+		header->number = static_cast<dserver_callnum_t>(header->number & ~DSERVER_CALL_SELF_VOUCHER_FLAG);
+	}
+
+	x86sim_rpcstats_tick(header->number);
+	std::shared_ptr<Process> process = nullptr;
+	std::shared_ptr<Thread> thread = nullptr;
+
+	// first, make sure we know this call number
+	switch (header->number) {
+		case dserver_callnum_s2c:
+		case dserver_callnum_push_reply:
+		DSERVER_VALID_CALLNUM_CASES
+			break;
+
+		default:
+			throw std::invalid_argument("Invalid call number");
+	}
+
+	static const uid_t serverUid = getuid();
+
+	if (requestMessage.uid() != serverUid) {
+		throw std::runtime_error("System-reported message UID != darlingserver UID");
+	}
+
+	if ((header->number & DSERVER_CALL_UNMANAGED_FLAG) == 0) {
+		// now let's lookup (and possibly create) the process and thread making this call
+		process = processRegistry().registerIfAbsent(header->pid, [&]() {
+			std::shared_ptr<Process> tmp = nullptr;
+
+			FD lifetimePipe;
+			bool forkChild = false;
+			Process::NSID forkParentNSID = 0;
+
+			if (header->number == dserver_callnum_checkin) {
+				auto checkinCall = reinterpret_cast<dserver_rpc_call_checkin_t*>(header);
+				if (checkinCall->body.lifetime_listener_pipe != -1) {
+					lifetimePipe = FD(requestMessage.extractDescriptorAtIndex(checkinCall->body.lifetime_listener_pipe));
+					checkinCall->body.lifetime_listener_pipe = -1;
+				}
+				forkChild = checkinCall->body.is_fork;
+				forkParentNSID = checkinCall->body.parent_pid;
+			}
+
+			try {
+				tmp = std::make_shared<Process>(requestMessage.pid(), header->pid, static_cast<Process::Architecture>(header->architecture), std::move(lifetimePipe), forkChild, forkParentNSID);
+			} catch (std::system_error e) {
+				return tmp;
+			}
+
+			Server::sharedInstance().monitorProcess(tmp);
+			return tmp;
+		});
+
+		if (!process) {
+			callLog.error() << "Received call #" << header->number << " (" << dserver_callnum_to_string(header->number) << ") from non-existent process? PID " << header->pid << " (" << requestMessage.pid() << "), TID " << header->tid << "; dropped, the caller gets no reply" << callLog.endLog;
+
+			// ignore this call
+			// TODO: instead of ignoring it, we should return a generic reply indicating `-ESRCH` or something like that.
+			return nullptr;
+		}
+
+		// Ported from VibeDarling/darlingserver@37cb5e2 (Cristian Magherusan-Stanciu): checked before the thread is
+		// looked up or registered, so a rejected message cannot change a thread's reply address (it was checked after
+		// thread->setAddress()).
+		if (process->id() != requestMessage.pid()) {
+			throw std::runtime_error("System-reported message PID != darlingserver-recorded PID");
+		}
+
+		thread = threadRegistry().registerIfAbsent(header->tid, [&]() {
+			std::shared_ptr<Thread> tmp = nullptr;
+
+			void* stackHint = nullptr;
+
+			if (header->number == dserver_callnum_checkin) {
+				auto checkinCall = reinterpret_cast<dserver_rpc_call_checkin_t*>(header);
+				stackHint = reinterpret_cast<void*>(checkinCall->body.stack_hint);
+			}
+
+			try {
+				tmp = std::make_shared<Thread>(process, header->tid, stackHint);
+			} catch (std::system_error e) {
+				return tmp;
+			}
+
+			tmp->setAddress(requestMessage.address());
+			tmp->registerWithProcess();
+			return tmp;
+		});
+
+		if (!thread) {
+			callLog.error() << "Received call #" << header->number << " (" << dserver_callnum_to_string(header->number) << ") from non-existent thread? PID " << header->pid << " (" << requestMessage.pid() << "), TID " << header->tid << "; dropped, the caller gets no reply" << callLog.endLog;
+
+			// ignore this call
+			// TODO: instead of ignoring it, we should return a generic reply indicating `-ESRCH` or something like that.
+			return nullptr;
+		}
+
+		// Ported from VibeDarling/darlingserver@feef733 (Cristian Magherusan-Stanciu): the thread a call names must
+		// belong to the calling process; otherwise one process could run a call on another's thread and replace its
+		// reply address. (A thread detached at exec is unregistered by notifyDead().)
+		if (thread->process() != process) {
+			throw std::runtime_error("Message TID belongs to a different process");
+		}
+
+		thread->setAddress(requestMessage.address());
+	}
+
+	if (callLog.enabled(Log::Type::Debug)) {
+		auto pidString = (process) ? (std::to_string(process->id()) + " (" + std::to_string(process->nsid()) + ")") : (std::to_string(header->pid) + " (-1)");
+		auto tidString = (thread) ? (std::to_string(thread->id()) + " (" + std::to_string(thread->nsid()) + ")") : (std::to_string(header->tid) + " (-1)");
+		callLog.debug() << "Received call #" << header->number << " (" << dserver_callnum_to_string(header->number) << ") from PID " << pidString << ", TID " << tidString << callLog.endLog;
+	}
+
+	if (header->number == dserver_callnum_s2c) {
+		// this is an S2C reply
+
+		std::optional<Thread::S2CStaleCall> stale = std::nullopt;
+		bool accepted = false;
+
+		if (requestMessage.data().size() >= sizeof(dserver_s2c_replyhdr_t)) {
+			const uint32_t sequence = reinterpret_cast<const dserver_s2c_replyhdr_t*>(requestMessage.data().data())->sequence;
+			std::unique_lock lock(thread->_rwlock);
+
+			if (thread->_s2cCallInFlight && !thread->_s2cReply && sequence == thread->_s2cSequence) {
+				thread->_s2cReply = std::move(requestMessage);
+				accepted = true;
+			} else {
+				// a call whose wait was interrupted; nobody is waiting for its reply any more
+				auto& calls = thread->_s2cStaleCalls;
+				auto it = std::find_if(calls.begin(), calls.end(), [&](const auto& call) { return call.sequence == sequence; });
+				if (it != calls.end()) {
+					stale = *it;
+					calls.erase(it);
+				}
+			}
+		}
+
+		if (accepted) {
+			dtape_semaphore_up(thread->_s2cReplySempahore);
+		} else if (stale) {
+			callLog.debug() << "Discarding reply to an abandoned S2C call" << callLog.endLog;
+			if (stale->mappingLength > 0) {
+				// nobody will use the memory the abandoned mmap call mapped; it is unmapped before the next S2C call
+				thread->_s2cNoteStaleMapping(requestMessage, stale->mappingLength, stale->mappingReusable);
+			}
+			if (stale->usedInterrupt) {
+				// the client's S2C interrupt handler is waiting for us to let it go
+				dtape_semaphore_up(thread->_s2cInterruptExitSemaphore);
+			}
+		} else {
+			// a misbehaving client can send a reply nobody asked for; dropping it is the only safe thing to do
+			callLog.error() << "Received unexpected S2C reply; ignoring it" << callLog.endLog;
+		}
+
+		return nullptr;
+	} else if (header->number == dserver_callnum_push_reply) {
+		// this is a reply push
+		// (used to send interrupted replies back to the server)
+
+		auto pushReplyCall = reinterpret_cast<const dserver_rpc_call_push_reply_t*>(requestMessage.data().data());
+		Message replyToSave(pushReplyCall->reply_size, 0);
+
+		// extract the reply-push synchronization pipe
+		// owned here so it is closed on every exit; the client is blocked on the read end and EOF releases it
+		FD pipeDesc(requestMessage.extractDescriptorAtIndex(requestMessage.descriptors().size() - 1));
+		char tmp = 1;
+
+		if (!pipeDesc) {
+			throw std::runtime_error("Failed to extract reply-push synchronization pipe");
+		}
+
+		if (!process->readMemory(pushReplyCall->reply, replyToSave.data().data(), pushReplyCall->reply_size)) {
+			throw std::runtime_error("Failed to read client-pushed reply body");
+		}
+
+		replyToSave.replaceDescriptors(requestMessage.descriptors());
+		requestMessage.replaceDescriptors({});
+
+		replyToSave.setAddress(requestMessage.address());
+
+		bool pending = false;
+		{
+			std::unique_lock lock(thread->_rwlock);
+			// the client can push more than one reply: e.g. when a signal arrives while it waits for the reply to
+			// interrupt_exit, the new interrupt_enter sees both that reply and the reply to the call the first signal
+			// interrupted (sent after interrupt_exit). all of them are kept, in order.
+			// the client pushes replies only while it waits for the reply to its latest interrupt_enter, so they belong to
+			// that interrupt. if we haven't started handling it yet, keep them for it.
+			if ((thread->_pendingCall && thread->_pendingCall->number() == Call::Number::InterruptEnter) || !thread->_pendingInterrupts.empty()) {
+				// this means the client got interrupted after we had already sent a reply for the interrupted call,
+				// the client saw this unexpected reply while waiting for interrupt_enter to respond and sent it back to us,
+				// and we received both calls (interrupt_enter and push_reply) at the same time.
+				// the interrupt_enter can also still be queued behind the call that sent the reply (see `Thread::setPendingCall`):
+				// the call has replied, but the interrupt is only scheduled once the call's microthread returns. the reply must
+				// not go to an interrupt that is already being handled: with none, it would be dropped (and the client would
+				// wait for it forever); for a nested interrupt, it would only be sent once the outer interrupt exits.
+				thread->_pendingSavedReplies.push_back(std::move(replyToSave));
+				pending = true;
+			} else {
+				if (thread->_interrupts.empty()) {
+					throw std::runtime_error("Client tried to push reply outside of interrupt");
+				}
+				thread->_interrupts.top().savedReplies.push_back(std::move(replyToSave));
+			}
+		}
+
+		callLog.debug() << *thread << ": Saved client-pushed reply (" << (pending ? "pending" : "normal") << ")" << callLog.endLog;
+
+		// write a byte to the pipe so the caller can continue
+		write(pipeDesc.fd(), &tmp, sizeof(tmp));
+
+		return nullptr;
+	}
+
+	// a sigprocess call from a libsystem_kernel that predates the exception state ends before it. take it as one without
+	// exception state: dropping it as too short would leave the thread waiting for the reply forever
+	if (header->number == dserver_callnum_sigprocess && requestMessage.data().size() == offsetof(dserver_rpc_call_sigprocess_t, body.exception_fault_address)) {
+		requestMessage.data().resize(sizeof(dserver_rpc_call_sigprocess_t), 0);
+		header = reinterpret_cast<dserver_rpc_callhdr_t*>(requestMessage.data().data());
+	}
+
+	uint32_t rpcRingOffer = 0;
+	if (header->number == dserver_callnum_host_self_trap &&
+		requestMessage.data().size() == sizeof(dserver_rpc_call_host_self_trap_t) + sizeof(dserver_rpc_ring_offer) &&
+		requestMessage.descriptors().empty()) {
+		dserver_rpc_ring_offer offer;
+		memcpy(&offer, requestMessage.data().data() + sizeof(dserver_rpc_call_host_self_trap_t), sizeof(offer));
+		if (offer.magic == DSERVER_RPC_RING_MAGIC &&
+			(offer.version == DSERVER_RPC_RING_VERSION || offer.version == DSERVER_RPC_RING_FUTEX_VERSION)) {
+			rpcRingOffer = offer.version;
+		}
+	}
+
+	// finally, let's construct the call class
+
+	#define CALL_CASE(_callName, _className) \
+		case dserver_callnum_ ## _callName: { \
+			if (requestMessage.data().size() < sizeof(dserver_rpc_call_ ## _callName ## _t)) { \
+				throw std::invalid_argument("Message buffer was too small for dserver_call_" #_callName "_t"); \
+			} \
+			result = std::make_shared<_className>(thread, reinterpret_cast<dserver_rpc_call_ ## _callName ## _t*>(header), std::move(requestMessage)); \
+		} break;
+
+	switch (header->number) {
+		DSERVER_CONSTRUCT_CASES
+
+		default:
+			throw std::invalid_argument("Invalid call number");
+	}
+
+	#undef CALL_CASE
+
+	// x86Sim (willi/darlingserver#14): Thread::_s2cPerform() gives mldr's checkin and thread-exit checkout the S2C
+	// signal (mldr's RPC hooks abort on an S2C call); libsystem's (fork child's checkin, exec's checkout) serve it inline.
+	if (auto checkin = std::dynamic_pointer_cast<Checkin>(result)) {
+		result->_madeByMldr = !checkin->_body.is_fork;
+	} else if (auto checkout = std::dynamic_pointer_cast<Checkout>(result)) {
+		result->_madeByMldr = checkout->_body.exec_listener_pipe < 0;
+	}
+
+	result->_rpcRingOffer = rpcRingOffer;
+	result->_selfVoucher = selfVoucher;
+
+	if (thread) {
+		// x86Sim (willi/darlingserver#13): a call queued behind the pending one is scheduled when that one is done
+		try {
+			if (!thread->setPendingCall(result)) {
+				callLog.debug() << *thread << ": Call queued behind the pending call" << callLog.endLog;
+				return nullptr;
+			}
+		} catch (const std::exception& ex) {
+			// A competing call was rejected before it entered a thread slot. Reply -EAGAIN so the
+			// guest can retry instead of unwinding to the server's top-level guard and dying.
+			callLog.error() << "setPendingCall rejected call (number " << header->number
+				<< "): " << ex.what() << "; replying -EAGAIN instead of dropping" << callLog.endLog;
+			result->markArmingRefused();
+			result->sendBasicReply(-EAGAIN);
+			return nullptr;
+		}
+		return result;
+	} else {
+		Thread::kernelAsync([result]() {
+			result->processCall();
+		});
+		return nullptr;
+	}
+};

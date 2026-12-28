@@ -41,6 +41,7 @@ static void thread_unlock(thread_t) {}
 static void thread_mtx_lock(thread_t) {}
 static void thread_mtx_unlock(thread_t) {}
 static void dtape_sq_name_ended(int, mach_port_name_t name) { endedName = name; }
+static void dtape_sq_voucher_set(mach_port_name_t) {}
 static void ipc_voucher_reference(ipc_voucher_t v) { if (v) ++v->refs; }
 static void ipc_voucher_release(ipc_voucher_t v) {
 	if (v && --v->refs == 0) {

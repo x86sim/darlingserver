@@ -2988,17 +2988,7 @@ kern_return_t thread_set_voucher_name(mach_port_name_t name) {
 	}
 
 	thread_replace_voucher(current_thread(), voucher, name, ledger);
-
-	// the next time the thread can set it without asking, as long as the right is there
-	if (name != MACH_PORT_NULL) {
-		ipc_space_t space = current_space();
-		is_read_lock(space);
-		ipc_entry_t entry = is_active(space) ? ipc_entry_lookup(space, name) : IE_NULL;
-		if (entry != IE_NULL && (entry->ie_bits & MACH_PORT_TYPE_SEND) && ip_kotype(ip_object_to_port(entry->ie_object)) == IKOT_VOUCHER) {
-			dtape_sq_voucher_named(space, name);
-		}
-		is_read_unlock(space);
-	}
+	dtape_sq_voucher_set(name);
 	return KERN_SUCCESS;
 }
 

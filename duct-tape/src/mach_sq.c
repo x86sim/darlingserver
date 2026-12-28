@@ -957,6 +957,22 @@ void dtape_sq_voucher_named(ipc_space_t space, mach_port_name_t name)
 	}
 }
 
+void dtape_sq_voucher_set(mach_port_name_t name)
+{
+	ipc_space_t space = current_space();
+	ipc_entry_t entry;
+
+	if (name == MACH_PORT_NULL) {
+		return;
+	}
+	is_read_lock(space);
+	entry = is_active(space) ? ipc_entry_lookup(space, name) : IE_NULL;
+	if (entry != IE_NULL && (entry->ie_bits & MACH_PORT_TYPE_SEND) && ip_kotype(ip_object_to_port(entry->ie_object)) == IKOT_VOUCHER) {
+		dtape_sq_voucher_named(space, name);
+	}
+	is_read_unlock(space);
+}
+
 void dtape_sq_entry_modified(ipc_space_t space, mach_port_name_t name, ipc_entry_t entry)
 {
 	ipc_port_t port;

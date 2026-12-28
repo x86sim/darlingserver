@@ -27,7 +27,7 @@
 
 _Static_assert(sizeof(dsq_node_t) == DSQ_NODE_SIZE, "node size");
 _Static_assert(offsetof(dsq_node_t, msg) == DSQ_NODE_HEADER, "node header size");
-_Static_assert(sizeof(dsq_s_header_t) == 1024, "S header size");
+_Static_assert(sizeof(dsq_s_header_t) == 2048, "S header size");
 _Static_assert(sizeof(dsq_name_entry_t) == 12, "name entry size");
 _Static_assert(sizeof(dsq_s_slot_t) == 40, "S slot size");
 _Static_assert(sizeof(dsq_q_slot_t) == 64, "Q slot size");

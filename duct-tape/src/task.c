@@ -680,6 +680,10 @@ void dtape_task_set_sigexc_enabled(dtape_task_t* task, bool enabled) {
 	}
 };
 
+bool dtape_task_sigexc_enabled(dtape_task_t* task) {
+	return task->has_sigexc;
+};
+
 void dtape_task_sigexc_stop_begin(dtape_task_t* task, int bsd_signal_number) {
 	libsimple_lock_lock(&task->sigexc_stop_lock);
 	++task->sigexc_stops;
@@ -707,6 +711,27 @@ bool dtape_task_take_sigexc_stop(dtape_task_t* task, int* bsd_signal_number) {
 	}
 	libsimple_lock_unlock(&task->sigexc_stop_lock);
 	return stopped;
+};
+
+void dtape_task_classic_suspend(dtape_task_t* task) {
+	task_suspend_internal(&task->xnu_task);
+};
+
+void dtape_task_classic_unsuspend(dtape_task_t* task) {
+	task_resume_internal(&task->xnu_task);
+};
+
+void dtape_task_classic_report(dtape_task_t* task, int bsd_signal_number) {
+	libsimple_lock_lock(&task->sigexc_stop_lock);
+	task->sigexc_stop_signal = bsd_signal_number;
+	task->sigexc_stop_unreported = true;
+	libsimple_lock_unlock(&task->sigexc_stop_lock);
+};
+
+void dtape_task_classic_clear_report(dtape_task_t* task) {
+	libsimple_lock_lock(&task->sigexc_stop_lock);
+	task->sigexc_stop_unreported = false;
+	libsimple_lock_unlock(&task->sigexc_stop_lock);
 };
 
 bool dtape_task_try_resume(dtape_task_t* task) {

@@ -135,6 +135,8 @@ namespace DarlingServer {
 		pid_t id() const { return _id; }
 		pid_t nsid() const { return _nsid; }
 		bool readMemory(uint64_t, void*, uint64_t) { return true; }
+		bool dead = false;
+		bool isDead() const { return dead; }
 	};
 
 	struct Call;
@@ -162,6 +164,8 @@ namespace DarlingServer {
 		pid_t nsid() const { return _nsid; }
 		void setAddress(Address a) { address = a; }
 		void registerWithProcess() {}
+		bool dead = false;
+		void notifyDead() { dead = true; }
 		bool rejectPendingCall = false; // as when a competing call is already pending
 		bool setPendingCall(std::shared_ptr<Call> c) {
 			if (rejectPendingCall) throw std::runtime_error("a call is already pending");

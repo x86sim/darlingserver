@@ -152,6 +152,7 @@ add_executable(darlingserver
 	src/trust-store.cpp
 	src/prefix-setup.cpp
 	src/run-mode.cpp
+	src/translation-job.cpp
 )
 
 add_dependencies(darlingserver

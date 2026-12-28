@@ -164,6 +164,7 @@ void dtape_task_dying(dtape_task_t* task);
 void dtape_task_set_dyld_info(dtape_task_t* task, uint64_t address, uint64_t length);
 void dtape_task_inherit_dyld_info(dtape_task_t* task, dtape_task_t* parent_task);
 void dtape_task_set_sigexc_enabled(dtape_task_t* task, bool enabled);
+bool dtape_task_sigexc_enabled(dtape_task_t* task);
 void dtape_task_set_executable_path(dtape_task_t* task, const char* path);
 void dtape_task_set_executable_uuid(dtape_task_t* task, const uint8_t uuid[16]);
 void dtape_task_get_proc_identifiers(dtape_task_t* task, uint64_t* unique_id,
@@ -176,6 +177,12 @@ bool dtape_task_try_resume(dtape_task_t* task);
  * Returns true at most once per stop and sets *bsd_signal_number to the signal.
  */
 bool dtape_task_take_sigexc_stop(dtape_task_t* task, int* bsd_signal_number);
+
+// the stop of a classically traced process: its suspension, and the stop that take_sigexc_stop reports
+void dtape_task_classic_suspend(dtape_task_t* task);
+void dtape_task_classic_unsuspend(dtape_task_t* task);
+void dtape_task_classic_report(dtape_task_t* task, int bsd_signal_number);
+void dtape_task_classic_clear_report(dtape_task_t* task);
 
 /**
  * Looks up a live process by its PID.

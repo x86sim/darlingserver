@@ -339,14 +339,23 @@ DarlingServer::Thread::Thread(std::shared_ptr<Process> process, NSID nsid, void*
 
 	lastThreadIDOffset.store(_tid - static_cast<pid_t>(_nstid), std::memory_order_relaxed);
 
-	// NOTE: it's okay to use raw `this` without a shared pointer because the duct-taped thread will always live for less time than this Thread instance
-	_dtapeThread = dtape_thread_create(process->_dtapeTask, _nstid, this);
+	{
+		// a worker that destroys the last thread of the process retires the process, and that releases the task. it
+		// marks the process dead under this lock first, so the task stays until we have our reference on it
+		std::shared_lock processLock(process->_rwlock);
+		if (process->_dead) {
+			throw std::system_error(ESRCH, std::generic_category(), "The process of the new thread has died");
+		}
+
+		// NOTE: it's okay to use raw `this` without a shared pointer because the duct-taped thread will always live for less time than this Thread instance
+		_dtapeThread = dtape_thread_create(process->_dtapeTask, _nstid, this);
+		_s2cPerformSempahore = dtape_semaphore_create(process->_dtapeTask, 1);
+		_s2cReplySempahore = dtape_semaphore_create(process->_dtapeTask, 0);
+		_s2cInterruptEnterSemaphore = dtape_semaphore_create(process->_dtapeTask, 0);
+		_s2cInterruptExitSemaphore = dtape_semaphore_create(process->_dtapeTask, 0);
+	}
 	// a new thread starts with the task-wide debug state, as on XNU (machine_thread_inherit_taskwide)
 	dtape_thread_inherit_debug_state(_dtapeThread);
-	_s2cPerformSempahore = dtape_semaphore_create(process->_dtapeTask, 1);
-	_s2cReplySempahore = dtape_semaphore_create(process->_dtapeTask, 0);
-	_s2cInterruptEnterSemaphore = dtape_semaphore_create(process->_dtapeTask, 0);
-	_s2cInterruptExitSemaphore = dtape_semaphore_create(process->_dtapeTask, 0);
 
 	threadLog.info() << "New thread created with ID " << _tid << " and NSID " << _nstid << " for process with ID " << (process ? process->id() : -1) << " and NSID " << (process ? process->nsid() : -1);
 };
@@ -1465,6 +1474,22 @@ void DarlingServer::Thread::processSignal(int bsdSignalNumber, int linuxSignalNu
 	// until thread_resume() is called.
 	dtape_thread_wait_while_user_suspended(_dtapeThread);
 
+	// a classically traced process stops for the signal it is about to take, and takes what its tracer chooses
+	if (auto process = this->process()) {
+		while (pendingSignal() != 0) {
+			auto stop = process->beginClassicStop(pendingSignal());
+			if (stop == Process::ClassicStop::None) {
+				break;
+			}
+			dtape_thread_wait_while_user_suspended(_dtapeThread);
+			if (stop == Process::ClassicStop::Stopped) {
+				setPendingSignal(process->classicResumeSignal());
+				break;
+			}
+			// that was another thread's stop; this signal gets its own
+		}
+	}
+
 	{
 		std::unique_lock lock(_rwlock);
 		_processingSignal = false;
@@ -2457,6 +2482,7 @@ dtape_spawn_port_actions_t* DarlingServer::Thread::_takeSpawnPortsLocked() {
 void DarlingServer::Thread::notifyDead() {
 	bool canRelease = false;
 	dtape_spawn_port_actions_t* spawnPorts;
+	dtape_thread_t* dtapeThread;
 
 	{
 		std::unique_lock lock(_rwlock);
@@ -2467,6 +2493,11 @@ void DarlingServer::Thread::notifyDead() {
 		threadLog.info() << *this << ": thread dying" << threadLog.endLog;
 		_dead = true;
 		spawnPorts = _takeSpawnPortsLocked();
+
+		// once the lock is released, a worker that finishes the active call releases the duct-taped thread, so it needs
+		// a reference of our own
+		dtapeThread = _dtapeThread;
+		dtape_thread_retain(dtapeThread);
 
 		// the thread's TSD may be unmapped from now on
 		_cancelMarkedAddress = 0;
@@ -2485,13 +2516,15 @@ void DarlingServer::Thread::notifyDead() {
 	// keep ourselves alive until the duct-taped context is done
 	_selfReference = shared_from_this();
 
+	dtape_thread_dying(dtapeThread);
+
 	// S2C calls other threads wait for on this one are never answered now
-	kernelAsync([self = shared_from_this(), spawnPorts]() {
+	// dtape_thread_release needs a microthread context
+	kernelAsync([self = shared_from_this(), spawnPorts, dtapeThread]() {
 		self->_s2cWakeForDeath();
 		dtape_spawn_port_actions_destroy(spawnPorts);
+		dtape_thread_release(dtapeThread);
 	});
-
-	dtape_thread_dying(_dtapeThread);
 
 	if (canRelease) {
 		_scheduleRelease();

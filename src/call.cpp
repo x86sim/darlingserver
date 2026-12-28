@@ -214,6 +214,7 @@ std::shared_ptr<DarlingServer::Call> DarlingServer::Call::callFromMessage(Messag
 			throw std::runtime_error("System-reported message PID != darlingserver-recorded PID");
 		}
 
+		bool newThread = false;
 		thread = threadRegistry().registerIfAbsent(header->tid, [&]() {
 			std::shared_ptr<Thread> tmp = nullptr;
 
@@ -232,8 +233,15 @@ std::shared_ptr<DarlingServer::Call> DarlingServer::Call::callFromMessage(Messag
 
 			tmp->setAddress(requestMessage.address());
 			tmp->registerWithProcess();
+			newThread = true;
 			return tmp;
 		});
+
+		if (newThread && process->isDead()) {
+			// the process died before the thread was registered with it, so its death did not reach the thread
+			thread->notifyDead();
+			return nullptr;
+		}
 
 		if (!thread) {
 			callLog.error() << "Received call #" << header->number << " (" << dserver_callnum_to_string(header->number) << ") from non-existent thread? PID " << header->pid << " (" << requestMessage.pid() << "), TID " << header->tid << "; dropped, the caller gets no reply" << callLog.endLog;
@@ -623,7 +631,7 @@ void DarlingServer::Call::SpawnExecCheckout::processCall() {
 	uint64_t generation = 0;
 	auto checkout = [&]() -> int {
 		if (_body.dataless_policy < -1 || _body.dataless_policy > 1 ||
-				(_body.dataless_policy == -1 && !_body.ports_ticket && !_body.requirement_size)) {
+				(_body.dataless_policy == -1 && !_body.ports_ticket && !_body.requirement_size && !_body.disclaim)) {
 			return -EINVAL;
 		}
 		if (_body.requirement_size &&
@@ -650,6 +658,8 @@ void DarlingServer::Call::SpawnExecCheckout::processCall() {
 		if (_body.dataless_policy != -1) {
 			options.datalessPolicy = _body.dataless_policy == 1;
 		}
+		// This only affects the caller itself, and only once its next image runs.
+		options.disclaimResponsibility = _body.disclaim;
 		SpawnPorts actions(nullptr, dtape_spawn_port_actions_destroy);
 		if (_body.ports_ticket) {
 			std::unique_lock lock(thread->_rwlock);
@@ -1215,6 +1225,58 @@ void DarlingServer::Call::DatalessMaterialization::processCall() {
 	_sendReply(-ESRCH, false);
 };
 
+void DarlingServer::Call::PtraceClassic::processCall() {
+	int code = 0;
+
+	if (auto maybeTargetProcess = processRegistry().lookupEntryByNSID(_body.target)) {
+		code = _mediateTracing(*maybeTargetProcess);
+		if (code == 0) {
+			(*maybeTargetProcess)->setClassicTraced();
+		}
+	} else {
+		code = ESRCH;
+	}
+
+	_sendReply(code);
+};
+
+void DarlingServer::Call::PtraceResume::processCall() {
+	int code = 0;
+	bool classic = false;
+	std::shared_ptr<Process> caller;
+
+	if (auto thread = _thread.lock()) {
+		caller = thread->process();
+	}
+
+	if (auto maybeTargetProcess = processRegistry().lookupEntryByNSID(_body.target)) {
+		auto target = *maybeTargetProcess;
+		classic = target->classicTraced();
+		if (classic) {
+			code = (caller && caller == target->tracerProcess()) ? target->resumeClassicStop(_body.signal, _body.detach) : EPERM;
+		}
+	} else {
+		// not negated, like the other errors of the tracing calls
+		code = ESRCH;
+	}
+
+	_sendReply(code, classic);
+};
+
+void DarlingServer::Call::SignalsReported::processCall() {
+	bool reported = false;
+
+	if (_body.target == 0) {
+		for (const auto& process: processRegistry().copyEntries()) {
+			reported = reported || process->signalsReported();
+		}
+	} else if (auto maybeTargetProcess = processRegistry().lookupEntryByNSID(_body.target)) {
+		reported = (*maybeTargetProcess)->signalsReported();
+	}
+
+	_sendReply(0, reported);
+};
+
 void DarlingServer::Call::TakeSigexcStop::processCall() {
 	int code = 0;
 	int32_t signal = 0;
@@ -1236,6 +1298,10 @@ void DarlingServer::Call::TakeSigexcStop::processCall() {
 				code = -ESRCH;
 			} else if (dtape_task_take_sigexc_stop(targetProcess->_dtapeTask, &bsdSignal)) {
 				signal = bsdSignal;
+			} else if (targetProcess->_classicTraced) {
+				// all stops of a classically traced process are reported here, so wait4(2) must not report a Linux
+				// stop of it a second time
+				signal = -1;
 			}
 		} else {
 			code = -EPERM;
@@ -1369,7 +1435,14 @@ void DarlingServer::Call::PthreadKill::processCall() {
 
 	if (auto targetThread = Thread::threadForPort(_body.thread_port)) {
 		try {
-			targetThread->sendSignal(_body.signal);
+			int signal = _body.signal;
+			auto process = targetThread->process();
+			// SIGSTKFLT stands for a SIGSTOP that the target handles, in order to report it to its debugger. Without
+			// one the kernel stops the process.
+			if (signal == SIGSTKFLT && process && !process->signalsReported()) {
+				signal = SIGSTOP;
+			}
+			targetThread->sendSignal(signal);
 		} catch (std::system_error e) {
 			code = -e.code().value();
 		}
@@ -2923,6 +2996,10 @@ void DarlingServer::Call::CsRegisterLaunchImage::processCall() {
 	thread = _thread.lock();
 	process = thread ? thread->process() : nullptr;
 	int code = process ? *result : -ESRCH;
+	if (process && code != 0) {
+		codeSigningLog.info() << *process << ": the image is refused under its launch requirement: " <<
+			(image->error.empty() ? "its signature does not satisfy the requirement" : image->error) << codeSigningLog.endLog;
+	}
 	if (code == 0 && !process->registerCodeSigningImage(image, generation)) {
 		code = -EPERM;
 	}

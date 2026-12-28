@@ -61,6 +61,7 @@ namespace DarlingServer {
 		// A Call rejected in setPendingCall never entered a thread slot; its -EAGAIN reply must not deactivate one.
 		bool _armingRefused = false;
 		uint32_t _rpcRingOffer = 0;
+		std::optional<uint32_t> _selfVoucher; // the voucher the thread set since its last call (DSERVER_CALL_SELF_VOUCHER_FLAG)
 		std::shared_ptr<RpcRingLane> _rpcRingReply;
 
 		// under the target's code signing policy, whether `tracer` may trace `target`; 0, EPERM or EBUSY
@@ -81,6 +82,7 @@ namespace DarlingServer {
 		virtual Number number() const = 0;
 		// x86Sim (willi/darlingserver#14): mldr's checkin or thread-exit checkout, not libsystem's (fork child, exec)
 		bool madeByMldr() const { return _madeByMldr; };
+		std::optional<uint32_t> selfVoucher() const { return _selfVoucher; };
 		std::shared_ptr<Thread> thread() const;
 
 		virtual void processCall() = 0;

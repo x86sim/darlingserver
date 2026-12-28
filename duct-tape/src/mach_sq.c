@@ -942,8 +942,35 @@ void dtape_sq_name_ended(ipc_space_t space, mach_port_name_t name)
 	dtape_sq_region_t* region = space->is_task == TASK_NULL ? NULL :
 		__atomic_load_n(&dtape_task_for_xnu_task(space->is_task)->sq_region, __ATOMIC_ACQUIRE);
 	if (region) {
+		uint32_t ended = name;
+		__atomic_compare_exchange_n(dsq_voucher_name(&region->view, name), &ended, 0, false, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED);
 		__atomic_fetch_add(dsq_name_ended(&region->view, name), 1, __ATOMIC_RELEASE);
 	}
+}
+
+void dtape_sq_voucher_named(ipc_space_t space, mach_port_name_t name)
+{
+	dtape_sq_region_t* region = space->is_task == TASK_NULL ? NULL :
+		__atomic_load_n(&dtape_task_for_xnu_task(space->is_task)->sq_region, __ATOMIC_ACQUIRE);
+	if (region) {
+		__atomic_store_n(dsq_voucher_name(&region->view, name), name, __ATOMIC_RELEASE);
+	}
+}
+
+void dtape_sq_voucher_set(mach_port_name_t name)
+{
+	ipc_space_t space = current_space();
+	ipc_entry_t entry;
+
+	if (name == MACH_PORT_NULL) {
+		return;
+	}
+	is_read_lock(space);
+	entry = is_active(space) ? ipc_entry_lookup(space, name) : IE_NULL;
+	if (entry != IE_NULL && (entry->ie_bits & MACH_PORT_TYPE_SEND) && ip_kotype(ip_object_to_port(entry->ie_object)) == IKOT_VOUCHER) {
+		dtape_sq_voucher_named(space, name);
+	}
+	is_read_unlock(space);
 }
 
 void dtape_sq_entry_modified(ipc_space_t space, mach_port_name_t name, ipc_entry_t entry)

@@ -5059,6 +5059,11 @@ done_with_reply:
 					    MACH_MSG_TYPE_MOVE_SEND, IPC_OBJECT_COPYOUT_FLAGS_NONE,
 					    NULL, NULL, ip_to_object(voucher));
 					/* voucher port is unlocked */
+#ifdef __DARLING__
+					if (kr == KERN_SUCCESS) {
+						dtape_sq_voucher_named(space, voucher_name);
+					}
+#endif
 				} else {
 					voucher_type = MACH_MSGH_BITS_ZERO;
 					release_voucher_port = voucher;

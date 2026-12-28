@@ -2988,6 +2988,7 @@ kern_return_t thread_set_voucher_name(mach_port_name_t name) {
 	}
 
 	thread_replace_voucher(current_thread(), voucher, name, ledger);
+	dtape_sq_voucher_set(name);
 	return KERN_SUCCESS;
 }
 

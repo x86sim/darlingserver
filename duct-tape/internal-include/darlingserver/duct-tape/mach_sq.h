@@ -54,6 +54,12 @@ void dtape_sq_port_leave_locked(struct ipc_port* port, uint32_t reason);
 // the name may mean another port from now on (see dsq_name_ended())
 void dtape_sq_name_ended(struct ipc_space* space, mach_port_name_t name);
 
+// `name` is a send right to a voucher: the task may set it as a thread's voucher without asking (see dsq_s_header.vouchers).
+// The space is locked, so the right can't end meanwhile.
+void dtape_sq_voucher_named(struct ipc_space* space, mach_port_name_t name);
+// The same after the current thread has set `name` as its voucher.
+void dtape_sq_voucher_set(mach_port_name_t name);
+
 // ipc_entry_modified(): the rights of an entry changed. space write-locked
 void dtape_sq_entry_modified(struct ipc_space* space, mach_port_name_t name, struct ipc_entry* entry);
 

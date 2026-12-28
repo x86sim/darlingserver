@@ -1506,7 +1506,9 @@ DSERVER_RPC_WIRE_BEGIN
 
 """)
 
-public_header.write("#define DSERVER_CALL_UNMANAGED_FLAG 0x80000000U\n\n")
+public_header.write("#define DSERVER_CALL_UNMANAGED_FLAG 0x80000000U\n")
+public_header.write("// a uint32_t follows the call: the voucher the thread has set since its last call (0: none), which it has when this one runs\n")
+public_header.write("#define DSERVER_CALL_SELF_VOUCHER_FLAG 0x40000000U\n\n")
 public_header.write("enum dserver_callnum {\n")
 # DSERVER_S2C_CALL_NUMBER (rpc-supplement.h)
 public_header.write("\tdserver_callnum_s2c = 0x52cca12,\n")

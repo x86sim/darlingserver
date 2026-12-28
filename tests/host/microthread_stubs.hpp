@@ -1,3 +1,4 @@
+#include <optional>
 #include <atomic>
 // Only the surrounding services are stand-ins. The scheduler, continuation,
 // suspend and return functions are compiled verbatim from src/thread.cpp.
@@ -82,6 +83,7 @@ struct Call {
 	int reply = -1;
 	Number number() const { return kind; }
 	void processCall() { body(); }
+	std::optional<uint32_t> selfVoucher() const { return std::nullopt; }
 	bool isXNUTrap() const { return true; }
 	bool isBSDTrap() const { return false; }
 	void sendBSDReply(int, unsigned) { std::abort(); }
@@ -169,6 +171,7 @@ inline void dtape_thread_exiting(void* context) {
 	if (thread->onExit)
 		thread->onExit();
 }
+inline int dtape_thread_set_voucher(uint32_t) { return 0; }
 inline void dtape_thread_sigexc_enter(void*, bool) {}
 inline void dtape_thread_sigexc_enter2(void*) {}
 inline DarlingServer::StackPool DarlingServer::Thread::stackPool;

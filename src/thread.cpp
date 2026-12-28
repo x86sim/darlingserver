@@ -647,6 +647,10 @@ void DarlingServer::Thread::microthreadWorker() {
 	self->_currentContinuation = nullptr;
 	self->makePendingCallActive();
 	try {
+		if (const auto voucher = self->_activeCall->selfVoucher()) {
+			// (a name that has stopped being a voucher since leaves the thread's voucher as it is)
+			dtape_thread_set_voucher(*voucher);
+		}
 		self->_activeCall->processCall();
 	} catch (const std::exception& e) {
 		callThrew(self, e.what());

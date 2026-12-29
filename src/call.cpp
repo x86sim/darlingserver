@@ -153,6 +153,8 @@ std::shared_ptr<DarlingServer::Call> DarlingServer::Call::callFromMessage(Messag
 	std::shared_ptr<Process> process = nullptr;
 	std::shared_ptr<Thread> thread = nullptr;
 
+	static const uid_t serverUid = getuid();
+
 	// first, make sure we know this call number
 	switch (header->number) {
 		case dserver_callnum_s2c:
@@ -160,11 +162,21 @@ std::shared_ptr<DarlingServer::Call> DarlingServer::Call::callFromMessage(Messag
 		DSERVER_VALID_CALLNUM_CASES
 			break;
 
-		default:
-			throw std::invalid_argument("Invalid call number");
+		default: {
+			if (requestMessage.uid() != serverUid) {
+				throw std::invalid_argument("Invalid call number");
+			}
+			// a client built for a newer server: it gets an error for this call instead of waiting for ever
+			Message reply(sizeof(dserver_rpc_replyhdr_t), 0);
+			reply.setAddress(requestMessage.address());
+			auto replyHeader = reinterpret_cast<dserver_rpc_replyhdr_t*>(reply.data().data());
+			replyHeader->number = header->number;
+			replyHeader->code = -ENOSYS;
+			callLog.error() << "Unknown call number " << static_cast<uint32_t>(header->number) << " from PID " << requestMessage.pid() << ", answered with ENOSYS" << callLog.endLog;
+			Server::sharedInstance().sendMessage(std::move(reply));
+			return nullptr;
+		}
 	}
-
-	static const uid_t serverUid = getuid();
 
 	if (requestMessage.uid() != serverUid) {
 		throw std::runtime_error("System-reported message UID != darlingserver UID");
@@ -1263,6 +1275,24 @@ void DarlingServer::Call::PtraceResume::processCall() {
 	_sendReply(code, classic);
 };
 
+void DarlingServer::Call::ChildReaped::processCall() {
+	if (auto thread = _thread.lock()) {
+		Process::noteTraceeStatus(_body.pid, thread->process(), _body.wait_status);
+	}
+
+	_sendReply(0);
+};
+
+void DarlingServer::Call::TakeTraceeStatus::processCall() {
+	std::optional<int> status;
+
+	if (auto thread = _thread.lock()) {
+		status = Process::takeTraceeStatus(_body.target, thread->process());
+	}
+
+	_sendReply(0, status.has_value(), status.value_or(0));
+};
+
 void DarlingServer::Call::SignalsReported::processCall() {
 	bool reported = false;
 
@@ -2262,6 +2292,53 @@ void DarlingServer::Call::S2CPerform::processCall() {
 
 	_sendReply(code);
 };
+
+void DarlingServer::Call::SetThreadName::processCall() {
+	int code = 0;
+	char name[64] = {};
+
+	if (auto thread = _thread.lock()) {
+		auto process = thread->process();
+		if (!process) {
+			code = -ESRCH;
+		} else if (_body.name_length >= sizeof(name)) {
+			code = -ENAMETOOLONG;
+		} else if (_body.name_length > 0 && !process->readMemory((uintptr_t)_body.name, name, _body.name_length, &code)) {
+			code = -code;
+		} else {
+			dtape_thread_set_user_name(thread->_dtapeThread, name);
+		}
+	} else {
+		code = -ESRCH;
+	}
+
+	_sendReply(code);
+}
+
+void DarlingServer::Call::ProcThreadInfo::processCall() {
+	int code = -ESRCH;
+	dtape_thread_user_info_t info = {};
+
+	auto thread = _thread.lock();
+	auto process = thread ? thread->process() : nullptr;
+	auto target = processRegistry().lookupEntryByNSID(_body.pid);
+	if (process && target) {
+		for (const auto& candidate : (*target)->threads()) {
+			std::unique_ptr<dtape_thread_t, decltype(&dtape_thread_release)> dtapeThread(
+				candidate->retainDuctTapeThread(), dtape_thread_release);
+			if (dtapeThread && dtape_thread_user_info(dtapeThread.get(), _body.thread, _body.by_id, &info)) {
+				code = 0;
+				break;
+			}
+		}
+		if (code == 0 && !process->writeMemory((uintptr_t)_body.name, info.name, sizeof(info.name), &code)) {
+			code = -code;
+		}
+	}
+
+	_sendReply(code, info.user_time, info.system_time, info.policy, info.run_state, info.current_priority, info.priority,
+		info.max_priority);
+}
 
 void DarlingServer::Call::SetExecutablePath::processCall() {
 	int code = 0;
@@ -3327,7 +3404,7 @@ void DarlingServer::Call::CsVerifyImage::processCall() {
 			trustAnswers.emplace_back(hash, answer);
 			return answer;
 		};
-		auto sharedCache = CodeSigning::verifySharedCache(call->_body.image, call->_body.image_offset);
+		auto sharedCache = CodeSigning::verifySharedCache(call->_body.image, call->_body.image_offset, checks);
 		*inSharedCache = sharedCache.has_value();
 		*library = sharedCache ? std::move(*sharedCache) :
 			CodeSigning::verifyImage(call->_body.image, call->_body.image_offset, checks, trusted);
@@ -3381,18 +3458,21 @@ void DarlingServer::Call::CsVerifySimulatorLoader::processCall() {
 
 void DarlingServer::Call::CsVerifyDyldCache::processCall() {
 	auto thread = _thread.lock();
-	if (!thread || !thread->process()) {
+	auto process = thread ? thread->process() : nullptr;
+	if (!process) {
 		_sendReply(-ESRCH);
 		return;
 	}
+	auto checks = CodeSigning::checksForPolicy(process->codeSigningState().code_signing_policy);
+	process.reset();
 
 	// Keep the request and its file descriptor alive if the guest thread
 	// exits while the blocking worker is still reading the cache.
 	auto call = std::static_pointer_cast<CsVerifyDyldCache>(thread->activeCall());
 	thread.reset();
 	auto result = std::make_shared<int>(-EIO);
-	Thread::runBlocking([call = std::move(call), result] {
-		*result = CodeSigning::verifyDyldCache(call->_body.file, call->_body.signature_offset, call->_body.signature_size);
+	Thread::runBlocking([call = std::move(call), result, checks] {
+		*result = CodeSigning::verifyDyldCache(call->_body.file, call->_body.signature_offset, call->_body.signature_size, checks);
 	});
 	_sendReply(*result);
 }

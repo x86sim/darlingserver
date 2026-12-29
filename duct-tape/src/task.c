@@ -377,6 +377,9 @@ dtape_task_t* dtape_task_create(dtape_task_t* parent_task, uint32_t nsid, void* 
 		task->bsd_proc->p_pgrpid = old->p_pgrpid;
 		task->bsd_proc->p_uniqueid = old->p_uniqueid;
 		task->bsd_proc->p_puniqueid = old->p_puniqueid;
+		// so does P_LSIGEXC: whoever traces the process goes on getting its signals as exceptions, starting with the
+		// SIGTRAP that reports the exec
+		task->has_sigexc = parent_task->has_sigexc;
 	} else if (parent_task && parent_task->bsd_proc) {
 		task->bsd_proc->p_ppid = parent_task->bsd_proc->p_pid;
 		task->bsd_proc->p_puniqueid = parent_task->bsd_proc->p_uniqueid;
@@ -975,6 +978,7 @@ struct task_basic_info_64_2 {
 };
 #pragma pack(pop)
 #define TASK_BASIC_INFO_64_2_COUNT (sizeof(struct task_basic_info_64_2) / sizeof(natural_t))
+_Static_assert(TASK_BASIC_INFO_64_2_COUNT == 10, "the size of task_basic_info_64_2");
 #endif
 
 kern_return_t task_info(task_t xtask, task_flavor_t flavor, task_info_t task_info_out, mach_msg_type_number_t* task_info_count) {
@@ -987,9 +991,7 @@ kern_return_t task_info(task_t xtask, task_flavor_t flavor, task_info_t task_inf
 	switch (flavor) {
 		case TASK_BASIC_INFO_32:
 		case TASK_BASIC_INFO_64:
-#ifdef TASK_BASIC_INFO_64_2
 		case TASK_BASIC_INFO_64_2:
-#endif
 		case MACH_TASK_BASIC_INFO: {
 			uint64_t utimeus;
 			uint64_t stimeus;
@@ -1048,7 +1050,6 @@ kern_return_t task_info(task_t xtask, task_flavor_t flavor, task_info_t task_inf
 				info->system_time.seconds = stimeus / USEC_PER_SEC;
 				info->system_time.microseconds = stimeus % USEC_PER_SEC;
 				info->policy = POLICY_TIMESHARE;
-#ifdef TASK_BASIC_INFO_64_2
 			} else if (flavor == TASK_BASIC_INFO_64_2) {
 				struct task_basic_info_64_2* info = (void*)task_info_out;
 
@@ -1066,7 +1067,6 @@ kern_return_t task_info(task_t xtask, task_flavor_t flavor, task_info_t task_inf
 				info->system_time.seconds = stimeus / USEC_PER_SEC;
 				info->system_time.microseconds = stimeus % USEC_PER_SEC;
 				info->policy = POLICY_TIMESHARE;
-#endif
 			} else {
 				struct mach_task_basic_info* info = (void*)task_info_out;
 

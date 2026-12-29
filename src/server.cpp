@@ -232,8 +232,8 @@ struct DTapeHooks {
 		return static_cast<dtape_thread_state_t>(static_cast<DarlingServer::Thread*>(thread_context)->getRunState());
 	};
 
-	static bool dtape_hook_thread_get_stats(void* thread_context, char* name, size_t name_size, uint64_t* user_time_ns, uint64_t* system_time_ns) {
-		return static_cast<DarlingServer::Thread*>(thread_context)->getStats(name, name_size, *user_time_ns, *system_time_ns);
+	static bool dtape_hook_thread_get_stats(void* thread_context, uint64_t* user_time_ns, uint64_t* system_time_ns) {
+		return static_cast<DarlingServer::Thread*>(thread_context)->getStats(*user_time_ns, *system_time_ns);
 	};
 
 	static int dtape_hook_thread_send_signal(void* thread_context, int signal) {
@@ -1171,6 +1171,40 @@ void DarlingServer::Server::start() {
 
 	// shouldn't ever be reached (exiting the main loop would be an error), but just in case
 	dtape_deinit();
+};
+
+void DarlingServer::Server::monitorInitProcess(pid_t pid, int launcherPipe) {
+	int pidfd = syscall(SYS_pidfd_open, pid, 0);
+	if (pidfd < 0) {
+		serverLog.error() << "cannot watch launchd's process: " << strerror(errno) << serverLog.endLog;
+		return;
+	}
+
+	addMonitor(std::make_shared<Monitor>(std::make_shared<FD>(pidfd), Monitor::Event::Readable, false, false, [pid, launcherPipe](std::shared_ptr<Monitor>, Monitor::Event) {
+		int status;
+		const pid_t waited = waitpid(pid, &status, WNOHANG);
+		if (waited == 0) {
+			return;
+		}
+
+		if (waited != pid) {
+			// reaped by the ptrace attach to launchd's main thread (Thread::Thread()), which waits for the same pid
+			serverLog.error() << "launchd exited; stopping" << serverLog.endLog;
+			_exit(1);
+		}
+
+		if (WIFSIGNALED(status)) {
+			serverLog.error() << "launchd was killed by signal " << WTERMSIG(status) << " (" << strsignal(WTERMSIG(status)) << "); stopping" << serverLog.endLog;
+		} else if (WEXITSTATUS(status) != 0) {
+			serverLog.error() << "launchd exited with status " << WEXITSTATUS(status) << "; stopping" << serverLog.endLog;
+		}
+
+		// the launcher may be gone (EPIPE; SIGPIPE is ignored)
+		if (write(launcherPipe, &status, sizeof(status)) < 0) {
+			serverLog.debug() << "no launcher is waiting for launchd's status" << serverLog.endLog;
+		}
+		_exit(1);
+	}));
 };
 
 void DarlingServer::Server::monitorProcess(std::shared_ptr<Process> process) {

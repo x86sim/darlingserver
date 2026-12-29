@@ -27,12 +27,19 @@ struct dtape_opaque_ksyn_waitq_element {
 #if __aarch64__
 typedef arm_thread_state64_t dtape_arm64_thread_state_t;
 typedef arm_neon_state64_t dtape_arm64_float_state_t;
+typedef arm_debug_state64_t dtape_arm64_debug_state_t;
 #else
 typedef struct dtape_arm64_thread_state {
 	uint64_t x[29];
 	uint64_t fp, lr, sp, pc;
 	uint32_t cpsr, flags;
 } dtape_arm64_thread_state_t;
+
+// ARM_DEBUG_STATE64 (<mach/arm/_structs.h>)
+typedef struct dtape_arm64_debug_state {
+	uint64_t bvr[16], bcr[16], wvr[16], wcr[16];
+	uint64_t mdscr_el1;
+} dtape_arm64_debug_state_t;
 
 typedef struct dtape_arm64_float_state {
 	_Alignas(16) uint64_t q[32][2];
@@ -104,6 +111,7 @@ struct dtape_thread {
 	void* context;
 	dtape_mutex_link_t mutex_link;
 	const char* name;
+	char user_name[MAXTHREADNAMESIZE]; // set by pthread_setname_np()
 	uintptr_t pthread_handle;
 	uintptr_t dispatch_qaddr;
 	struct kevent_ctx_s kevent_ctx;
@@ -199,12 +207,14 @@ struct dtape_thread {
 	bool debug_state_set;
 	uint64_t debug_state[8];
 
-#if __aarch64__
 	// ARM_DEBUG_STATE64 as XNU keeps it per thread (bvr/bcr, wvr/wcr, mdscr_el1), after XNU's masking of the
 	// registers; the registers it enables are armed as perf events (thread_set_hw_breakpoints hook). All zero for a
 	// thread that has none armed.
-	arm_debug_state64_t arm_debug_state;
+	// On an x86 host the arm64 program is translated: the registers and MDSCR_EL1.SS go to the translation in the state
+	// the thread's signal handler returns with (dtape_thread_save_state_to_user()).
+	dtape_arm64_debug_state_t arm_debug_state;
 
+#if __aarch64__
 	// MDSCR_EL1.SS: where the stepped instruction can go (arm64-step.c), armed as execute breakpoints while the thread
 	// runs user code (step_armed) and remembered until a trap at one of them reports the step
 	uint64_t step_targets[2];

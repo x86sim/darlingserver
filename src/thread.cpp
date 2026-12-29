@@ -2301,9 +2301,9 @@ void DarlingServer::Thread::pushCallReply(std::shared_ptr<Call> expectedCall, Me
 	}
 };
 
-bool DarlingServer::Thread::getStats(char* name, size_t nameSize, uint64_t& userTimeNs, uint64_t& systemTimeNs) const {
+bool DarlingServer::Thread::getStats(uint64_t& userTimeNs, uint64_t& systemTimeNs) const {
 	auto process = this->process();
-	if (!process || isDead() || nameSize == 0) {
+	if (!process || isDead()) {
 		return false;
 	}
 
@@ -2312,7 +2312,6 @@ bool DarlingServer::Thread::getStats(char* name, size_t nameSize, uint64_t& user
 	if (process == Process::kernelProcess()) {
 		userTimeNs = 0;
 		systemTimeNs = 0;
-		name[0] = '\0';
 		return true;
 	}
 
@@ -2354,16 +2353,6 @@ bool DarlingServer::Thread::getStats(char* name, size_t nameSize, uint64_t& user
 	}
 	userTimeNs = utime * (1000000000ULL / ticksPerSecond);
 	systemTimeNs = stime * (1000000000ULL / ticksPerSecond);
-
-	std::string comm;
-	{
-		std::ifstream file(base + "/comm");
-		if (!std::getline(file, comm)) {
-			return false;
-		}
-	}
-	std::strncpy(name, comm.c_str(), nameSize - 1);
-	name[nameSize - 1] = '\0';
 
 	return true;
 };

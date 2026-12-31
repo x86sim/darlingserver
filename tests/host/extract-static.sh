@@ -5,7 +5,7 @@ src=$1
 shift
 for name in "$@"; do
 	awk -v n="$name" '
-		!on && /^[^[:space:]#]/ && index($0, " " n "(") { on = 1 }
+		!on && /^[^[:space:]#\/]/ && index($0, " " n "(") { on = 1 }
 		on { print }
 		on && /^};?$/ { on = 0; found = 1 }
 		END { exit found ? 0 : 1 }

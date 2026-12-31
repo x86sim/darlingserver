@@ -59,6 +59,10 @@
 #              the copy of a region and that pages the process never used are not read.
 #   voucher_ledger  includes thread_replace_voucher() and what uses it cut out of <source-root>/duct-tape/src/thread.c
 #              (tests/host/extract-static.sh); checks that the thread leaves the old voucher's ledger before the voucher goes.
+#   thread_cpu_time  includes <source-root>/internal-include/darlingserver/thread-cpu-time.hpp and reads the CPU time of
+#              a child that works for a few milliseconds at a time (exits 77 where the kernel keeps no such times).
+#   uninterruptible_wait  includes the functions that begin, interrupt and end a wait, cut out of <source-root>/duct-tape/src/thread.c
+#              and locks.c (tests/host/uninterruptible-wait-inc.sh); a signal or a death arrives during the wait.
 #   kqchan_send_stall  includes Kqchan::setup() and the send methods cut out of <source-root>/src/kqchan.cpp
 #              (tests/host/kqchan-send-inc.sh) with the real <source-root>/src/message.cpp and the monitor registry
 #              from src/server.cpp; sendmmsg() fails with ENOBUFS and ENOMEM on request, and a native epoll loop dispatches monitors.
@@ -225,10 +229,19 @@ case $test in
 		$cc -std=gnu11 -g -O1 -Wall -DMEMORY_ENTRY_FILL_INC="\"$work/memory_entry_fill.inc\"" -c -o "$work/fill.o" "$here/host/memory_entry_fill.c"
 		$cxx -std=c++17 -g -O1 -Wall -Wextra -DFIND_USED_INC="\"$work/find_used.inc\"" -o "$work/t" "$here/host/${test}_test.cpp" "$work/fill.o"
 		;;
+	thread_cpu_time)
+		$cxx $flags -Wall -Wextra -Werror -o "$work/t" "$here/host/${test}_test.cpp"
+		;;
 	voucher_ledger)
 		"$here/host/extract-static.sh" "$root/duct-tape/src/thread.c" bank_swap_thread_bank_ledger thread_replace_voucher \
 			thread_set_mach_voucher thread_set_voucher_name > "$work/voucher_ledger.inc"
 		$cxx $flags -Wall -Wextra -Werror -I"$work" -o "$work/t" "$here/host/${test}_test.cpp"
+		;;
+	uninterruptible_wait)
+		"$here/host/uninterruptible-wait-inc.sh" "$root" "$work/defs.inc" "$work/fns.inc"
+		$cc -std=gnu11 -g -O0 -Wall -fsanitize="${SANITIZE:-address,undefined}" -fno-sanitize-recover=undefined \
+			-DUNINTERRUPTIBLE_WAIT_DEFS_INC="\"$work/defs.inc\"" -DUNINTERRUPTIBLE_WAIT_FNS_INC="\"$work/fns.inc\"" \
+			-o "$work/t" "$here/host/uninterruptible_wait_test.c"
 		;;
 	microthread_migration)
 		sh "$here/host/microthread-inc.sh" "$root" "$work/microthread.inc"

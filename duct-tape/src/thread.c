@@ -325,10 +325,13 @@ void dtape_thread_destroy(dtape_thread_t* thread) {
 // our callers hold the thread's _rwlock, which thread_unblock() takes (to resume us) with the thread lock held.
 void dtape_thread_entering(dtape_thread_t* thread) {
 	// a running thread is not waiting.
-	// TH_UNINT stays: a thread resumed although nobody ended its wait is still on the wait queue and goes back to
-	// waiting (see thread_block_parameter()), and that wait must still not be interrupted. ending a wait clears it.
-	__atomic_and_fetch(&thread->xnu_thread.state, ~TH_WAIT, __ATOMIC_SEQ_CST);
-	__atomic_or_fetch(&thread->xnu_thread.state, TH_RUN, __ATOMIC_SEQ_CST);
+	// an uninterruptible wait stays: a thread resumed although nobody ended its wait is still on the wait queue and goes
+	// back to waiting (see thread_block_parameter()), and that wait must still not be interrupted. its timer can fire
+	// before the thread is back, and clear_wait_internal() only ends the wait of a thread with TH_WAIT. ending a wait
+	// clears both.
+	int state = __atomic_load_n(&thread->xnu_thread.state, __ATOMIC_SEQ_CST);
+	while (!__atomic_compare_exchange_n(&thread->xnu_thread.state, &state,
+		((state & TH_UNINT) ? state : (state & ~TH_WAIT)) | TH_RUN, false, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST)) {}
 	thread->xnu_thread.block_hint = kThreadWaitNone;
 };
 
@@ -341,6 +344,13 @@ void dtape_thread_set_handles(dtape_thread_t* thread, uintptr_t pthread_handle, 
 	thread->pthread_handle = pthread_handle;
 	thread->dispatch_qaddr = dispatch_qaddr;
 	thread_unlock(&thread->xnu_thread);
+};
+
+uintptr_t dtape_thread_pthread_handle(dtape_thread_t* thread) {
+	thread_lock(&thread->xnu_thread);
+	uintptr_t handle = thread->pthread_handle;
+	thread_unlock(&thread->xnu_thread);
+	return handle;
 };
 
 // Copies a thread name, cut to fit and always terminated. Not strlcpy: the duct tape links against the host's C
@@ -1497,7 +1507,8 @@ void dtape_thread_sigexc_enter(dtape_thread_t* thread, bool transparent) {
 	// thread_suspend() doesn't wait for a thread that is blocked in the kernel. that wait is interrupted as if the
 	// interrupt had found it in progress (see below): a semaphore wait is restarted, a receive returns
 	// MACH_RCV_INTERRUPTED (which mach_msg() retries unless the caller asked for MACH_RCV_INTERRUPT).
-	if (thread->wakeup_pending) {
+	// an uninterruptible wait goes on as well, as in XNU: its caller relies on the event or the timeout it waits for.
+	if (thread->wakeup_pending || (thread->xnu_thread.state & TH_UNINT)) {
 		thread->interrupt_deferred = true;
 		thread->wait_restart = transparent;
 	} else {
@@ -1508,7 +1519,7 @@ void dtape_thread_sigexc_enter(dtape_thread_t* thread, bool transparent) {
 		// with TH_WAIT cleared, clear_wait_internal() only takes the thread off its wait queue (thread_unblock() isn't
 		// called), so cancel the timer of a timed wait here
 		dtape_thread_cancel_wait_timer_locked(&thread->xnu_thread);
-		thread->xnu_thread.state &= ~(TH_UNINT | TH_WAIT);
+		thread->xnu_thread.state &= ~TH_WAIT;
 		thread->xnu_thread.wait_result = THREAD_INTERRUPTED;
 		clear_wait_internal(&thread->xnu_thread, THREAD_INTERRUPTED);
 	}
@@ -1576,12 +1587,17 @@ void dtape_thread_dying(dtape_thread_t* thread) {
 	libsimple_lock_lock(&thread->suspension_gate);
 	__atomic_store_n(&thread->suspension_dying, true, __ATOMIC_RELEASE);
 	thread_lock(&thread->xnu_thread);
-	// see dtape_thread_sigexc_enter()
-	dtape_thread_cancel_wait_timer_locked(&thread->xnu_thread);
-	thread->xnu_thread.state &= ~(TH_UNINT | TH_WAIT);
-	thread->xnu_thread.state |= TH_TERMINATE;
-	thread->xnu_thread.wait_result = THREAD_INTERRUPTED;
-	clear_wait_internal(&thread->xnu_thread, THREAD_INTERRUPTED);
+	// see dtape_thread_sigexc_enter(). a dying thread's wait is not started again
+	thread->wait_restart = false;
+	if (thread->wakeup_pending || (thread->xnu_thread.state & TH_UNINT)) {
+		thread->interrupt_deferred = true;
+	} else {
+		dtape_thread_cancel_wait_timer_locked(&thread->xnu_thread);
+		thread->xnu_thread.state &= ~TH_WAIT;
+		thread->xnu_thread.state |= TH_TERMINATE;
+		thread->xnu_thread.wait_result = THREAD_INTERRUPTED;
+		clear_wait_internal(&thread->xnu_thread, THREAD_INTERRUPTED);
+	}
 	thread_unlock(&thread->xnu_thread);
 	libsimple_lock_unlock(&thread->suspension_gate);
 
@@ -1718,6 +1734,8 @@ again:
 	}
 
 	thread->wakeup_pending = false;
+	// dtape_thread_entering() runs without the thread lock and can write back the flags of a wait that ends just then
+	thread->xnu_thread.state &= ~(TH_WAIT | TH_UNINT);
 	thread_unlock(&thread->xnu_thread);
 
 	if (continuation) {

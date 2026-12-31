@@ -236,6 +236,10 @@ struct DTapeHooks {
 		return static_cast<DarlingServer::Thread*>(thread_context)->getStats(*user_time_ns, *system_time_ns);
 	};
 
+	static bool dtape_hook_thread_get_cpu_time(void* thread_context, uint64_t* time_ns) {
+		return static_cast<DarlingServer::Thread*>(thread_context)->getCpuTime(*time_ns);
+	};
+
 	static int dtape_hook_thread_send_signal(void* thread_context, int signal) {
 		try {
 			// a dead thread can't take the signal; sendSignal() would drop it silently
@@ -633,6 +637,7 @@ struct DTapeHooks {
 		.thread_lookup_eternal = dtape_hook_thread_lookup_eternal,
 		.thread_get_state = dtape_hook_thread_get_state,
 		.thread_get_stats = dtape_hook_thread_get_stats,
+		.thread_get_cpu_time = dtape_hook_thread_get_cpu_time,
 		.thread_send_signal = dtape_hook_thread_send_signal,
 		.thread_context_dispose = dtape_hook_thread_context_dispose,
 		.thread_eternal_id = dtape_hook_thread_eternal_id,

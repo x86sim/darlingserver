@@ -255,6 +255,7 @@ namespace DarlingServer {
 
 		void _dispose();
 		void _scheduleRelease();
+		static void _releaseEndedRunner(std::function<void()> release);
 
 		static void _handleInterruptEnterForCurrentThread(bool transparent);
 		bool _keepInterruptHandlerStackLocked();

@@ -2018,6 +2018,10 @@ static kern_return_t x86sim_vm_map_external(vm_map_t target_map, mach_vm_offset_
 	if (!(flags & VM_FLAGS_ANYWHERE) && (mach_vm_trunc_page(*address) & mask) != 0) {
 		return KERN_NO_SPACE;
 	}
+	// as XNU below a task's __PAGEZERO; the hooks also return 0 for failure, so page 0 would stay mapped
+	if (!(flags & VM_FLAGS_ANYWHERE) && *address < (uint64_t)sysconf(_SC_PAGESIZE)) {
+		return KERN_INVALID_ADDRESS;
+	}
 
 	if (!IP_VALID(port)) {
 		// anonymous memory, like mach_vm_allocate
@@ -2688,6 +2692,16 @@ kern_return_t mach_vm_remap_external(vm_map_t target_map, mach_vm_offset_t* addr
 	// a port that is not a task port converts to a null map
 	if (target_map == VM_MAP_NULL || src_map == VM_MAP_NULL) {
 		return KERN_INVALID_ARGUMENT;
+	}
+
+	if (size == 0 || memory_address > UINTPTR_MAX - VM_MAP_PAGE_MASK(src_map) ||
+			size > UINTPTR_MAX - VM_MAP_PAGE_MASK(src_map) - memory_address) {
+		return KERN_INVALID_ARGUMENT;
+	}
+
+	// page 0 is refused as in mach_vm_map_external(), after the argument checks, as in XNU
+	if (!(flags & VM_FLAGS_ANYWHERE) && *address < (uint64_t)sysconf(_SC_PAGESIZE)) {
+		return KERN_INVALID_ADDRESS;
 	}
 
 	if (!copy) {

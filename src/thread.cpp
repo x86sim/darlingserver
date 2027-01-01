@@ -1174,13 +1174,25 @@ static libsimple_lock_t kernelAsyncRunnerQueueLock;
 static dtape_semaphore_t* kernelAsyncRunnerQueueSempahore = nullptr;
 static uint64_t kernelAsyncRunnersAvailable = 0;
 static std::vector<std::shared_ptr<DarlingServer::Thread>> permanentKernelAsyncRunners;
+// The releases of temporary runners that ended. As jobs of kernelAsync() each needed a runner itself: with the permanent
+// ones busy that was another temporary one, whose end was the next such job, 11,000 in a row during a phone's boot.
+static std::vector<std::function<void()>> endedRunnerReleases;
 
 #define MAX_PERMANENT_KERNEL_RUNNERS 10
 
 static void kernelAsyncRunnerThreadWorker(bool permanent, std::shared_ptr<DarlingServer::Thread> self) {
 	do {
-		// we're going to wait for work; we're available now.
 		libsimple_lock_lock(&kernelAsyncRunnerQueueLock);
+		while (!endedRunnerReleases.empty()) {
+			auto release = std::move(endedRunnerReleases.back());
+			endedRunnerReleases.pop_back();
+			libsimple_lock_unlock(&kernelAsyncRunnerQueueLock);
+			release();
+			release = nullptr;
+			libsimple_lock_lock(&kernelAsyncRunnerQueueLock);
+		}
+
+		// we're going to wait for work; we're available now.
 		++kernelAsyncRunnersAvailable;
 		libsimple_lock_unlock(&kernelAsyncRunnerQueueLock);
 
@@ -1283,6 +1295,17 @@ void DarlingServer::Thread::kernelAsync(std::function<void()> fn) {
 
 	if (spawnFailure) {
 		std::rethrow_exception(spawnFailure);
+	}
+};
+
+// the next runner that looks for work does it, and one that waits is woken to look
+void DarlingServer::Thread::_releaseEndedRunner(std::function<void()> release) {
+	libsimple_lock_lock(&kernelAsyncRunnerQueueLock);
+	endedRunnerReleases.push_back(std::move(release));
+	const bool first = endedRunnerReleases.size() == 1;
+	libsimple_lock_unlock(&kernelAsyncRunnerQueueLock);
+	if (first) {
+		dtape_semaphore_up(kernelAsyncRunnerQueueSempahore);
 	}
 };
 
@@ -2664,7 +2687,7 @@ void DarlingServer::Thread::_scheduleRelease() {
 	// schedule the duct-taped thread to be released
 	// dtape_thread_release needs a microthread context, so we call it within a kernel microthread
 	threadLog.debug() << *this << ": scheduling release" << threadLog.endLog;
-	kernelAsync([self = shared_from_this()]() {
+	auto release = [self = shared_from_this()]() {
 		// S2C calls that still wait on this thread were woken by its death (`notifyDead()`); the last of them to leave
 		// destroys the semaphores
 		self->_s2cRetire();
@@ -2672,7 +2695,12 @@ void DarlingServer::Thread::_scheduleRelease() {
 		auto thread = std::exchange(self->_dtapeThread, nullptr);
 		lock.unlock();
 		dtape_thread_release(thread);
-	});
+	};
+	if (_tid != -1) {
+		kernelAsync(std::move(release));
+	} else {
+		_releaseEndedRunner(std::move(release));
+	}
 };
 
 void DarlingServer::Thread::_handleInterruptEnterForCurrentThread(bool transparent) {

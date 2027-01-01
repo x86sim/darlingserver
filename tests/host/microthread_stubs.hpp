@@ -160,6 +160,7 @@ struct Thread: std::enable_shared_from_this<Thread> {
 	dtape_spawn_port_actions_t* _takeSpawnPortsLocked() { return nullptr; }
 	void dropRpcRingLane();
 	static void kernelAsync(std::function<void()> fn);
+	static void _releaseEndedRunner(std::function<void()> release) { kernelAsync(std::move(release)); }
 #else
 	void notifyDead() { std::abort(); }
 	void _scheduleRelease() { std::abort(); }

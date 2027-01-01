@@ -51,6 +51,7 @@
 #include <ipc/ipc_mqueue.h>
 #include <kern/waitq.h>
 #include <ipc/ipc_kmsg.h>
+#include <vm/vm_kern.h>
 #include <mach/mach_traps.h>
 
 #include <stdlib.h>
@@ -99,7 +100,8 @@ typedef struct dtape_sq_region {
 	dsq_view_t view;
 	bool poisoned;
 	dtape_task_t* task;
-	uint32_t free_slot;
+	uint32_t free_slot;         // given back; UINT32_MAX: none
+	uint32_t slots_ready;       // those from here on were never used: zeros in pages nothing has touched
 	uint32_t snode_free_count;
 	uint16_t snode_free[DSQ_SNODES];
 	uint32_t gen;
@@ -142,12 +144,26 @@ static void sq_poison(dtape_sq_region_t* region, const char* why)
 	dtape_log_error("%d: shared message queues disabled for this task: %s", region->task->saved_pid, why);
 
 	// every slot closes now; each port's queue moves to the port the next time the server has it locked
-	for (uint32_t i = 0; i < DSQ_SLOTS; i++) {
+	for (uint32_t i = 0; i < region->slots_ready; i++) {
 		dtape_sq_slot_t* slot = &region->slots[i];
 		if ((slot->port != IP_NULL || slot->pset != NULL) && !slot->closing) {
 			sq_close_for_later(slot);
 		}
 	}
+}
+
+// the slot the next port or set gets, which the caller takes off the free list; NULL when all are in use (region locked)
+static dtape_sq_slot_t* sq_next_slot_locked(dtape_sq_region_t* region)
+{
+	if (region->free_slot == UINT32_MAX && region->slots_ready < DSQ_SLOTS) {
+		uint32_t i = region->slots_ready++;
+		region->slots[i].region = region;
+		region->slots[i].index = i;
+		region->slots[i].next_free = UINT32_MAX;
+		ipc_kmsg_queue_init(&region->slots[i].tokens);
+		region->free_slot = i;
+	}
+	return region->free_slot != UINT32_MAX ? &region->slots[region->free_slot] : NULL;
 }
 
 static void sq_record_tokens_locked(dtape_sq_region_t* region)
@@ -198,24 +214,19 @@ static const dtape_sq_history_entry_t* sq_slot_tokens(dtape_sq_slot_t* slot, uin
 
 bool dtape_sq_attach(dtape_task_t* task, void* s_map, void* q_map)
 {
-	dtape_sq_region_t* region = malloc(sizeof(*region));
-	if (!region) {
+	// pages of its own: a process uses a few of the slots, and the rest of these 77 KB are never touched
+	vm_offset_t pages = 0;
+	if (kernel_memory_allocate(kernel_map, &pages, sizeof(dtape_sq_region_t), 0, KMA_ZERO, VM_KERN_MEMORY_IPC) != KERN_SUCCESS) {
 		return false;
 	}
-	memset(region, 0, sizeof(*region));
+	dtape_sq_region_t* region = (dtape_sq_region_t*) pages;
 
 	lck_spin_init(&region->lock, LCK_GRP_NULL, LCK_ATTR_NULL);
 	region->view.s = s_map;
 	region->view.q = q_map;
 	region->task = task;
 
-	for (uint32_t i = 0; i < DSQ_SLOTS; i++) {
-		region->slots[i].region = region;
-		region->slots[i].index = i;
-		region->slots[i].next_free = (i + 1 < DSQ_SLOTS) ? i + 1 : UINT32_MAX;
-		ipc_kmsg_queue_init(&region->slots[i].tokens);
-	}
-	region->free_slot = 0;
+	region->free_slot = UINT32_MAX;
 	for (uint32_t i = 0; i < DSQ_SNODES; i++) {
 		region->snode_free[i] = (uint16_t) (DSQ_TNODES + DSQ_SNODES - 1 - i);
 	}
@@ -230,7 +241,7 @@ bool dtape_sq_attach(dtape_task_t* task, void* s_map, void* q_map)
 	dtape_sq_region_t* expected = NULL;
 	if (!__atomic_compare_exchange_n(&task->sq_region, &expected, region, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
 		lck_spin_destroy(&region->lock, LCK_GRP_NULL);
-		free(region);
+		kmem_free(kernel_map, pages, sizeof(*region));
 		return false;
 	}
 	return true;
@@ -247,7 +258,7 @@ void dtape_sq_task_tokens_changed(dtape_task_t* task)
 	sq_record_tokens_locked(region);
 	// messages the task publishes from now on are sent with the new tokens; one being published at this
 	// moment is either before the head seq read here or at or after it
-	for (uint32_t i = 0; i < DSQ_SLOTS; i++) {
+	for (uint32_t i = 0; i < region->slots_ready; i++) {
 		dtape_sq_slot_t* slot = &region->slots[i];
 		if (slot->port != IP_NULL) {
 			sq_mark_tokens_locked(slot, DSQ_H_SEQ(dsq_load(&region->view.q->slots[i].head)));
@@ -266,7 +277,7 @@ void dtape_sq_task_destroy(dtape_task_t* task)
 	task->sq_region = NULL;
 
 	// the space has been terminated, so every port has left the mode
-	for (uint32_t i = 0; i < DSQ_SLOTS; i++) {
+	for (uint32_t i = 0; i < region->slots_ready; i++) {
 		if (region->slots[i].port != IP_NULL || region->slots[i].pset != NULL) {
 			dtape_log_error("%d: a port is still in shared-queue mode after its space was terminated", task->saved_pid);
 		}
@@ -274,7 +285,7 @@ void dtape_sq_task_destroy(dtape_task_t* task)
 
 	dtape_hooks->sq_region_release(region->view.s, DSQ_S_SIZE, region->view.q, DSQ_Q_SIZE);
 	lck_spin_destroy(&region->lock, LCK_GRP_NULL);
-	free(region);
+	kmem_free(kernel_map, (vm_offset_t) region, sizeof(*region));
 }
 
 // mk_timer ports (kernel objects whose only message is the kernel's expiry message, with one preallocated kmsg) take
@@ -337,8 +348,8 @@ void dtape_sq_port_created(ipc_space_t space, mach_port_name_t name)
 	imq_lock(&port->ip_messages);
 	lck_spin_lock(&region->lock);
 
-	if (!region->poisoned && region->free_slot != UINT32_MAX) {
-		dtape_sq_slot_t* slot = &region->slots[region->free_slot];
+	dtape_sq_slot_t* slot = region->poisoned ? NULL : sq_next_slot_locked(region);
+	if (slot) {
 		dsq_s_slot_t* sslot = &region->view.s->slots[slot->index];
 		uint32_t rights = DSQ_RIGHT_RECEIVE | ((entry->ie_bits & MACH_PORT_TYPE_SEND) ? DSQ_RIGHT_SEND : 0) |
 		                  (sq_port_is_timer(port) ? DSQ_RIGHT_NOSEND : 0);
@@ -687,8 +698,8 @@ void dtape_sq_set_created(ipc_space_t space, mach_port_name_t name)
 	}
 
 	lck_spin_lock(&region->lock);
-	if (!region->poisoned && region->free_slot != UINT32_MAX) {
-		dtape_sq_slot_t* slot = &region->slots[region->free_slot];
+	dtape_sq_slot_t* slot = region->poisoned ? NULL : sq_next_slot_locked(region);
+	if (slot) {
 		dsq_s_slot_t* sslot = &region->view.s->slots[slot->index];
 		uint32_t rights = DSQ_RIGHT_RECEIVE | DSQ_RIGHT_SET;
 		uint32_t epoch;

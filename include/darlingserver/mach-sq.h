@@ -365,8 +365,12 @@ void dsq_task_node_free(const dsq_view_t* v, uint32_t index);
 // Server only: gives a task node it took back to the task (bounded; false if it gave up).
 bool dsq_server_node_return(const dsq_view_t* v, uint32_t index, uint32_t attempts);
 
-// Server only: initializes a new region (both objects are zero-filled).
+// Server only: initializes a new region (both objects are zero-filled), but for its slots.
 void dsq_region_init(const dsq_view_t* v);
+
+// Server only: a slot's first values, before its first dsq_slot_open(). Nothing looks at a slot before that, and a task uses a
+// few dozen of them: the others' pages (11 of a region's 18) are never touched.
+void dsq_slot_init(const dsq_view_t* v, uint32_t slot);
 
 // Server only: makes `slot` usable for a new port: an empty open queue, the given seqno and a new
 // epoch (returned). The previous port of the slot must have been closed. The head's seq (the futex word

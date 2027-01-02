@@ -1593,6 +1593,7 @@ public_header.write("enum dserver_callnum {\n")
 # DSERVER_S2C_CALL_NUMBER (rpc-supplement.h)
 public_header.write("\tdserver_callnum_s2c = 0x52cca12,\n")
 public_header.write("\tdserver_callnum_push_reply = 0xbadca11,\n")
+public_header.write("\tdserver_callnum_kqchan_post = 0xbadca12,\n")
 public_header.write("\tdserver_callnum_invalid = 0,\n")
 idx = 1
 for call in calls:
@@ -1646,6 +1647,15 @@ typedef struct dserver_rpc_call_push_reply {
 	uint64_t reply;
 	uint64_t reply_size;
 } dserver_rpc_call_push_reply_t;
+
+// a request on a Mach port kqueue channel that is an eventfd (rpc-supplement.h); one of the dserver_kqchan_call_mach_port_*
+// structures follows. No reply comes on the thread's socket.
+typedef struct dserver_rpc_call_kqchan_post {
+	dserver_rpc_callhdr_t header;
+	uint32_t channel;
+	uint32_t unused;
+	uint64_t shared_state; // the knote's dserver_kqchan_mach_port_block_t
+} dserver_rpc_call_kqchan_post_t;
 
 //
 // Debug calls
@@ -2069,6 +2079,7 @@ public_header.write("__attribute__((always_inline)) static const char* dserver_c
 public_header.write("\tswitch (callnum) {\n")
 public_header.write("\t\tcase dserver_callnum_s2c: return \"dserver_callnum_s2c\";\n")
 public_header.write("\t\tcase dserver_callnum_push_reply: return \"dserver_callnum_push_reply\";\n")
+public_header.write("\t\tcase dserver_callnum_kqchan_post: return \"dserver_callnum_kqchan_post\";\n")
 for call in calls:
 	call_name = call[0]
 	public_header.write("\t\tcase dserver_callnum_" + call_name + ": return \"dserver_callnum_" + call_name + "\";\n")

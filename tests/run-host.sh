@@ -54,6 +54,9 @@
 #   shared_entry_prune  includes dtape_map_prune_shared_entries() and the checks it calls cut out of
 #              <source-root>/duct-tape/src/memory.c (tests/host/shared-entry-prune-inc.sh), built as C against a stand-in
 #              map, lock and hooks; checks that the mappings are read once, without the entry lock held.
+#   frozen_copies  includes the functions that keep and drop the frozen copies cut out of
+#              <source-root>/duct-tape/src/memory.c; checks that one goes once nobody maps it, and not before, how many
+#              unmapped ones are kept, and with how many a send is compared.
 #   memory_entry_fill  includes x86sim_fill_memfd() cut out of <source-root>/duct-tape/src/memory.c and
 #              Process::findUsedMemory() cut out of <source-root>/src/process.cpp (tests/host/extract-static.sh); checks
 #              the copy of a region and that pages the process never used are not read.
@@ -66,6 +69,9 @@
 #   kqchan_send_stall  includes Kqchan::setup() and the send methods cut out of <source-root>/src/kqchan.cpp
 #              (tests/host/kqchan-send-inc.sh) with the real <source-root>/src/message.cpp and the monitor registry
 #              from src/server.cpp; sendmmsg() fails with ENOBUFS and ENOMEM on request, and a native epoll loop dispatches monitors.
+#   kqchan_channel  runs libkqueue's src/linux/machport.c (LIBKQUEUE, ../libkqueue next to <source-root> by default) against the channel
+#              code of <source-root>/src/kqchan.cpp, with an eventfd and with a socket pair: many ports and threads, merged wake-ups,
+#              deletion, fork, exec, bad requests. BREAK=1..10 breaks one rule on purpose (tests/host/kqchan-break.sh) and must fail.
 #   microthread_migration  includes the scheduler, continuation, suspend and return functions cut out of
 #              <source-root>/src/thread.cpp (tests/host/microthread-inc.sh) and migrates a microthread across OS threads.
 #   thread_death  includes Thread::notifyDead(), _scheduleRelease() and the scheduler cut out of <source-root>/src/thread.cpp;
@@ -126,9 +132,34 @@ case $test in
 	kqchan_send_stall)
 		sh "$here/host/monitor-registration-inc.sh" "$root" "$work/monitor_registration.inc"
 		sh "$here/host/kqchan-send-inc.sh" "$root" "$work/kqchan_send.inc"
-		$cxx -I"$here/host/kqchan-stubs" $flags -pthread -DMONITOR_REGISTRATION_INC="\"$work/monitor_registration.inc\"" \
+		$cxx -I"$here/host/kqchan-stubs" $flags -I"$root/include" -pthread -DMONITOR_REGISTRATION_INC="\"$work/monitor_registration.inc\"" \
 			-DKQCHAN_SEND_INC="\"$work/kqchan_send.inc\"" -o "$work/t" "$here/host/${test}_test.cpp" \
 			"$root/src/message.cpp" "$root/src/utility.cpp" "$here/host/log_stub.cpp"
+		;;
+	kqchan_channel)
+		# LIBKQUEUE: its source tree. BREAK=<n> breaks one rule of the channel on purpose (host/kqchan-break.sh); OLD_KERNEL_LIBRARY=1:
+		# the client finds no function to send requests with
+		client=${LIBKQUEUE:-$root/../libkqueue}
+		[ -f "$client/src/linux/machport.c" ] || { echo "SKIP kqchan_channel: no libkqueue at $client"; exit 77; }
+		sh "$here/host/monitor-registration-inc.sh" "$root" "$work/monitor_registration.inc"
+		sh "$here/host/kqchan-client-inc.sh" "$client" "$work/client"
+		{
+			echo 'static DarlingServer::Log kqchanMachPortLog("kqchan:mach_port"); static DarlingServer::Log kqchanLog("kqchan"); static std::atomic_uint64_t kqchanDebugIDCounter = 0;'
+			sed -n '/^\/\/ base class$/,/^\/\/ process$/p' "$root/src/kqchan.cpp"
+			echo 'static_assert(true)'
+			echo ';'
+			sh "$here/host/extract-static.sh" "$root/src/process.cpp" DarlingServer::Process::registerKqchan DarlingServer::Process::unregisterKqchan \
+				DarlingServer::Process::postToKqchan DarlingServer::Process::takeOldImageKqchannelsLocked
+		} > "$work/kqchan.inc"
+		[ -z "${BREAK:-}" ] || sh "$here/host/kqchan-break.sh" "$BREAK" "$work/kqchan.inc" "$work/client/machport.c"
+		mkdir -p "$work/gen/darlingserver"
+		python3 "$root/scripts/generate-rpc-wrappers.py" "$work/gen/darlingserver/rpc.h" "$work/rpc.internal.h" "$work/rpc.c" '"rpc.h"'
+		old=${OLD_KERNEL_LIBRARY:+-DOLD_KERNEL_LIBRARY}
+		$cc -w -g -O1 -fsanitize=${SANITIZE:-address,undefined} $old -I"$work/client" -I"$here/host" -I"$root/include" -c "$here/host/kqchan_channel_client.c" -o "$work/client.o"
+		$cxx -I"$here/host/kqchan-stubs" $flags -O1 $old -I"$here/host" -I"$work/gen" -I"$root/include" -pthread \
+			-DMONITOR_REGISTRATION_INC="\"$work/monitor_registration.inc\"" -DKQCHAN_INC="\"$work/kqchan.inc\"" -o "$work/t" \
+			"$here/host/${test}_test.cpp" "$work/client.o" "$root/src/message.cpp" "$root/src/utility.cpp" "$here/host/log_stub.cpp"
+		arg=${SECONDS_OF_STRESS:-2}
 		;;
 	logging)
 		$cxx -I"$here/host/logging-stubs" $flags -o "$work/t" "$here/host/${test}_test.cpp" "$root/src/logging.cpp"
@@ -222,6 +253,16 @@ case $test in
 		$cc -std=gnu11 -g -O0 -fsanitize=${SANITIZE:-address,undefined} -fno-sanitize-recover=undefined -Wall -Wno-attributes \
 			-I"$root/duct-tape/include" -I"$root/duct-tape/xnu/libkern" -DSHARED_ENTRY_PRUNE_INC="\"$work/shared_entry_prune.inc\"" \
 			-o "$work/t" "$here/host/${test}_test.c"
+		;;
+	frozen_copies)
+		grep -v '^static .*);$' "$root/duct-tape/src/memory.c" > "$work/memory.c" # (without the declarations ahead)
+		{
+			grep -h '^#define X86SIM_FROZEN_\|^static .* x86sim_frozen\[\|^static int x86sim_frozen_slots' "$root/duct-tape/src/memory.c"
+			"$here/host/extract-static.sh" "$work/memory.c" x86sim_memfd x86sim_reopen_readonly x86sim_frozen_now \
+				x86sim_frozen_unmapped x86sim_frozen_before x86sim_frozen_sweep x86sim_frozen_fd dtape_region_matches_memfd x86sim_frozen_match
+		} > "$work/frozen_copies.inc"
+		$cc -std=gnu11 -g -O0 -fsanitize=${SANITIZE:-address,undefined} -fno-sanitize-recover=undefined -Wall \
+			-DFROZEN_COPIES_INC="\"$work/frozen_copies.inc\"" -o "$work/t" "$here/host/${test}_test.c"
 		;;
 	memory_entry_fill)
 		"$here/host/extract-static.sh" "$root/duct-tape/src/memory.c" x86sim_zero_page x86sim_fill_memfd > "$work/memory_entry_fill.inc"

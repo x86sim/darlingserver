@@ -233,6 +233,36 @@ typedef struct dserver_kqchan_mach_port_shared {
 	uint32_t thread;
 } dserver_kqchan_mach_port_shared_t;
 
+/**
+ * A channel without a socket: an eventfd, of which both sides have a descriptor.
+ *
+ * A socket pair in two epolls takes 5.3 KB of kernel memory, and a phone has some 2,000 channels. A client that can do
+ * without puts a number of its choice for the channel (1 to 2^31 - 1, never used again in the process) into the upper half
+ * of `saved_filter_flags` when it opens one. A server that knows this answers with an eventfd, another with a socket.
+ *
+ * The client sends its requests with dserver_callnum_kqchan_post on the thread's server socket. The server writes what it has
+ * to say into `event` of the block and then adds to the eventfd. What it adds says what happened, in a field for each kind,
+ * so additions that the client takes together lose nothing. Only the steps can be more than one at a time. Of the two that
+ * use `event` only one is ever outstanding: the client sends a read only while the knote is disarmed and all steps of
+ * `sequence` are done.
+ *
+ * Nobody tells the server that the client has closed its descriptor. So the client always sends a detach, and the channels
+ * go with the program's image (exec) and with the process. A detach with no `shared_state` has no answer: for a channel whose
+ * open failed on the client's side, which may or may not exist.
+ */
+typedef struct dserver_kqchan_mach_port_block {
+	dserver_kqchan_mach_port_shared_t state;
+	dserver_kqchan_reply_mach_port_read_t event;
+} dserver_kqchan_mach_port_block_t;
+
+#define DSERVER_KQCHAN_COUNT_ANSWER    0x1ull         /* the request is done (a read: see `event`) */
+#define DSERVER_KQCHAN_COUNT_FAILED    0x100ull       /* the request failed */
+#define DSERVER_KQCHAN_COUNT_PROCESSED 0x10000ull     /* `event` has an event that the server processed (the code: MORE or 0) */
+#define DSERVER_KQCHAN_COUNT_NOTIFY    0x1000000ull   /* as dserver_kqchan_msgnum_notification */
+#define DSERVER_KQCHAN_COUNT_EMPTY     0x100000000ull /* the read is done and found nothing (`event` is not written) */
+#define DSERVER_KQCHAN_COUNT_STEP      0x10000000000ull /* a step of `sequence` is done, whatever came of it */
+#define DSERVER_KQCHAN_COUNTED(count, kind) (((count) / (kind)) & 0xff) /* (the steps: count / DSERVER_KQCHAN_COUNT_STEP) */
+
 typedef struct dserver_kqchan_call_mach_port_arm {
 	dserver_kqchan_callhdr_t header;
 	uint64_t shared_state DSERVER_RPC_ALIGN64;

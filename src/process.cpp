@@ -500,6 +500,7 @@ bool DarlingServer::Process::writeMemory(uintptr_t remoteAddress, const void* lo
 };
 
 void DarlingServer::Process::notifyCheckin(Architecture architecture, bool isFork, bool fromMainThread) {
+	std::vector<std::shared_ptr<Kqchan>> oldChannels; // freed after the lock
 	std::unique_lock lock(_rwlock);
 
 	// An exec'd image checks in on its main thread before creating any other thread, so that check-in, and only
@@ -542,6 +543,8 @@ void DarlingServer::Process::notifyCheckin(Architecture architecture, bool isFor
 			std::unique_lock threadLock(mainThread->_rwlock);
 			oldSpawnPorts = mainThread->_takeSpawnPortsLocked();
 		}
+
+		oldChannels = takeOldImageKqchannelsLocked();
 
 		// update the process architecture
 		_architecture = architecture;
@@ -765,7 +768,54 @@ void DarlingServer::Process::registerKqchan(std::shared_ptr<Kqchan> kqchan) {
 void DarlingServer::Process::unregisterKqchan(std::shared_ptr<Kqchan> kqchan) {
 	std::unique_lock lock(_rwlock);
 
-	_kqchannels.erase(kqchan->_idForProcess());
+	// (the next image numbers its channels from the start again)
+	auto it = _kqchannels.find(kqchan->_idForProcess());
+	if (it != _kqchannels.end() && it->second == kqchan) {
+		_kqchannels.erase(it);
+	}
+};
+
+std::vector<std::shared_ptr<DarlingServer::Kqchan>> DarlingServer::Process::takeOldImageKqchannelsLocked() {
+	std::vector<std::shared_ptr<Kqchan>> taken;
+	for (auto it = _kqchannels.begin(); it != _kqchannels.end();) {
+		if (it->first > UINT32_MAX) {
+			++it; // it has a socket, which hangs up by itself
+			continue;
+		}
+		std::static_pointer_cast<Kqchan::MachPort>(it->second)->imageGone();
+		taken.push_back(std::move(it->second));
+		it = _kqchannels.erase(it);
+	}
+	return taken;
+};
+
+void DarlingServer::Process::postToKqchan(const std::vector<uint8_t>& message) {
+	auto post = reinterpret_cast<const dserver_rpc_call_kqchan_post_t*>(message.data());
+	if (message.size() < sizeof(*post) + sizeof(dserver_kqchan_callhdr_t)) {
+		throw std::invalid_argument("Message buffer was too small for dserver_rpc_call_kqchan_post_t");
+	}
+	auto request = reinterpret_cast<const dserver_kqchan_callhdr_t*>(post + 1);
+
+	std::shared_ptr<Kqchan::MachPort> channel;
+	{
+		std::shared_lock lock(_rwlock);
+		auto it = _kqchannels.find(post->channel);
+		if (it != _kqchannels.end()) {
+			channel = std::dynamic_pointer_cast<Kqchan::MachPort>(it->second);
+		}
+	}
+	if (channel) {
+		channel->post(post->shared_state, request, message.size() - sizeof(*post));
+	} else if (request->number != dserver_kqchan_msgnum_mach_port_arm && post->shared_state != 0 && !isDead()) {
+		// its thread waits for an answer that nobody can give; a socket would have hung up, which ends the program, too
+		processLog.error() << *this << ": Request " << request->number << " on channel " << post->channel << ", which does not exist; ending the process" << processLog.endLog;
+		kill(id(), SIGKILL);
+	}
+};
+
+bool DarlingServer::Process::execPending() const {
+	std::shared_lock lock(_rwlock);
+	return _execsInFlight > 0 || _nativeExecsInFlight > 0;
 };
 
 bool DarlingServer::Process::waitForChildAfterFork() {

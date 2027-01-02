@@ -27,7 +27,7 @@
 #include <shared_mutex>
 #include <condition_variable>
 #include <stack>
-#include <deque>
+#include <list>
 #include <queue>
 #include <atomic>
 #include <vector>
@@ -103,8 +103,10 @@ namespace DarlingServer {
 		dtape_spawn_port_actions_t* _takeSpawnPortsLocked();
 		StackPool::Stack _stack;
 		bool _suspended = false;
-		ucontext_t _resumeContext;
-		ucontext_t _topContext;
+		// x86Sim: each is in the stack frame it returns to (suspend(), doWork(), the interrupt's handler), which lives as long
+		// as anyone may jump there: a ucontext_t takes 968 bytes, and only a thread that is at work or suspended needs any
+		ucontext_t* _resumeContext = nullptr;
+		ucontext_t* _topContext = nullptr;
 		libsimple_lock_t* _unlockMeWhenSuspending = nullptr;
 		std::function<void()> _currentContinuation = nullptr;
 #if DSERVER_ASAN
@@ -185,7 +187,7 @@ namespace DarlingServer {
 		uint32_t _bsdReturnValue = 0;
 		bool _interruptedForSignal = false;
 		std::function<void()> _interruptedContinuation = nullptr;
-		ucontext_t _syscallReturnHereDuringInterrupt;
+		ucontext_t* _syscallReturnHereDuringInterrupt = nullptr;
 		bool _didSyscallReturnDuringInterrupt = false;
 		bool _handlingInterruptedCall = false;
 		dtape_semaphore_t* _s2cInterruptEnterSemaphore = nullptr;
@@ -200,7 +202,7 @@ namespace DarlingServer {
 
 		struct InterruptContext {
 			// replies to send once the interrupt is over, in the order they were sent originally
-			std::deque<Message> savedReplies;
+			std::list<Message> savedReplies;
 			std::shared_ptr<Call> interruptedCall = nullptr;
 			StackPool::Stack savedStack;
 			std::function<void()> savedContinuation;
@@ -216,10 +218,11 @@ namespace DarlingServer {
 			// `_activeCallSinceNs` of the call that was interrupted; the handler's own calls overwrite the thread's stamp
 			uint64_t interruptedCallSinceNs = 0;
 		};
-		std::stack<InterruptContext> _interrupts;
-		std::queue<std::shared_ptr<Call>> _pendingInterrupts;
+		// x86Sim: lists, as most threads never have any: an empty std::deque holds 0.4 to 0.6 KB
+		std::stack<InterruptContext, std::list<InterruptContext>> _interrupts;
+		std::queue<std::shared_ptr<Call>, std::list<std::shared_ptr<Call>>> _pendingInterrupts;
 		// replies the client pushed back for an interrupt_enter we haven't started handling yet (pending or in `_pendingInterrupts`)
-		std::deque<Message> _pendingSavedReplies;
+		std::list<Message> _pendingSavedReplies;
 		bool _dead = false;
 		bool _releaseScheduled = false; // x86Sim (willi/darlingserver#10)
 		std::shared_ptr<Thread> _selfReference = nullptr;

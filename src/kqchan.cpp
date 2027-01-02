@@ -4,13 +4,16 @@
 #include <darlingserver/thread.hpp>
 #include <darlingserver/logging.hpp>
 
+#include <sys/eventfd.h>
 #include <sys/socket.h>
 #include <sys/timerfd.h>
 #include <fcntl.h>
+#include <signal.h>
 #include <algorithm>
 #include <atomic>
 #include <cstddef>
 #include <cstring>
+#include <utility>
 
 extern "C" void x86sim_rpcstat_slot(unsigned slot); // x86Sim (Speed 36): call.cpp counters
 static DarlingServer::Log kqchanLog("kqchan");
@@ -252,6 +255,16 @@ void DarlingServer::Kqchan::_stopMonitoring(std::shared_ptr<Monitor> socketMonit
 	}
 };
 
+void DarlingServer::Kqchan::_pushNotification() {
+	Message msg(sizeof(dserver_kqchan_call_notification_t), 0);
+
+	auto notification = reinterpret_cast<dserver_kqchan_call_notification_t*>(msg.data().data());
+	notification->header.number = dserver_kqchan_msgnum_notification;
+	notification->header.pid = 0;
+	notification->header.tid = 0;
+	_outbox.push(std::move(msg));
+};
+
 void DarlingServer::Kqchan::_sendNotification() {
 	x86sim_rpcstat_slot(502);
 	std::unique_lock lock(_notificationMutex);
@@ -270,18 +283,11 @@ void DarlingServer::Kqchan::_sendNotification() {
 	// now that we're sending the notification, we shouldn't send another one until our peer acknowledges this one
 	_canSendNotification = false;
 
-	Message msg(sizeof(dserver_kqchan_call_notification_t), 0);
-
-	auto notification = reinterpret_cast<dserver_kqchan_call_notification_t*>(msg.data().data());
-	notification->header.number = dserver_kqchan_msgnum_notification;
-	notification->header.pid = 0;
-	notification->header.tid = 0;
-
 	if (_deferNotification) {
-		_deferredNotification = std::move(msg);
+		_notificationDeferred = true;
 	} else {
 		lock.unlock(); // the outbox has its own lock
-		_outbox.push(std::move(msg));
+		_pushNotification();
 	}
 };
 
@@ -290,12 +296,9 @@ void DarlingServer::Kqchan::_sendDeferredNotification() {
 
 	_deferNotification = false;
 
-	if (_deferredNotification) {
-		Message notification(std::move(*_deferredNotification));
-		_deferredNotification = std::nullopt;
-
+	if (std::exchange(_notificationDeferred, false)) {
 		lock.unlock(); // the outbox has its own lock
-		_outbox.push(std::move(notification));
+		_pushNotification();
 	}
 };
 
@@ -314,12 +317,13 @@ void DarlingServer::Kqchan::logToStream(Log::Stream& stream) const {
 // mach port
 //
 
-DarlingServer::Kqchan::MachPort::MachPort(std::shared_ptr<DarlingServer::Process> process, uint32_t port, uint64_t receiveBuffer, uint64_t receiveBufferSize, uint64_t savedFilterFlags):
+DarlingServer::Kqchan::MachPort::MachPort(std::shared_ptr<DarlingServer::Process> process, uint32_t port, uint64_t receiveBuffer, uint64_t receiveBufferSize, uint64_t savedFilterFlags, uint32_t number):
 	Kqchan(process),
 	_port(port),
 	_receiveBuffer(receiveBuffer),
 	_receiveBufferSize(receiveBufferSize),
-	_savedFilterFlags(savedFilterFlags)
+	_savedFilterFlags(savedFilterFlags),
+	_number(number)
 {
 	kqchanMachPortLog.debug() << *this << ": Constructing Mach port kqchan" << kqchanMachPortLog.endLog;
 };
@@ -350,7 +354,8 @@ DarlingServer::Kqchan::MachPort::~MachPort() {
 };
 
 uintptr_t DarlingServer::Kqchan::MachPort::_idForProcess() const {
-	return reinterpret_cast<uintptr_t>(this);
+	// (no object is at so low an address)
+	return _number ? _number : reinterpret_cast<uintptr_t>(this);
 };
 
 std::shared_ptr<DarlingServer::Kqchan> DarlingServer::Kqchan::MachPort::sharedFromRoot() {
@@ -365,6 +370,18 @@ int DarlingServer::Kqchan::MachPort::setup() {
 	}
 
 	kqchanMachPortLog.debug() << *this << ": Setting up Mach port kqchan" << kqchanMachPortLog.endLog;
+
+	FD clientWake;
+	if (_number) {
+		// before the port can have an event for us
+		_wake = FD(eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK));
+		if (_wake) {
+			clientWake = FD(fcntl(_wake.fd(), F_DUPFD_CLOEXEC, 0));
+		}
+		if (!clientWake) {
+			throw std::system_error(errno, std::generic_category(), "Failed to create an eventfd");
+		}
+	}
 
 	// Hold a weak_ptr in a heap-allocated context freed only after dtape_kqchan_mach_port_destroy()
 	// completes, so an in-flight kqchan_notify() never dereferences a destroyed MachPort.
@@ -382,7 +399,7 @@ int DarlingServer::Kqchan::MachPort::setup() {
 		throw std::system_error(ESRCH, std::generic_category());
 	}
 
-	int fd = Kqchan::setup();
+	int fd = _number ? clientWake.extract() : Kqchan::setup();
 
 	if (dtape_kqchan_mach_port_has_events(_dtapeKqchan)) {
 		// if we already have an event, notify the kqchan;
@@ -397,52 +414,127 @@ int DarlingServer::Kqchan::MachPort::setup() {
 
 void DarlingServer::Kqchan::MachPort::_processMessages() {
 	while (auto msg = _inbox.pop()) {
-		if (msg->data().size() < sizeof(dserver_kqchan_callhdr_t)) {
-			throw std::invalid_argument("Message buffer was too small for kqchan call header");
+		_request(reinterpret_cast<dserver_kqchan_callhdr_t*>(msg->data().data()), msg->data().size());
+	}
+};
+
+void DarlingServer::Kqchan::MachPort::post(uint64_t sharedState, const void* request, size_t size) {
+	{
+		std::unique_lock lock(_notificationMutex);
+		_sharedState = sharedState;
+	}
+	auto callhdr = static_cast<const dserver_kqchan_callhdr_t*>(request);
+	try {
+		_request(callhdr, size);
+	} catch (const std::exception& e) {
+		kqchanMachPortLog.error() << *this << ": Failed to process a request (" << e.what() << ")" << kqchanMachPortLog.endLog;
+		// the client waits for the answer to all but an arm
+		if (callhdr->number != dserver_kqchan_msgnum_mach_port_arm) {
+			_signal(DSERVER_KQCHAN_COUNT_FAILED);
 		}
+	}
+};
 
-		auto callhdr = reinterpret_cast<dserver_kqchan_callhdr_t*>(msg->data().data());
+void DarlingServer::Kqchan::MachPort::imageGone() {
+	std::unique_lock lock(_notificationMutex);
+	_imageGone = true;
+	_detached = true;
+	_canSendNotification = false;
+};
 
-		switch (callhdr->number) {
-			case dserver_kqchan_msgnum_mach_port_modify: {
-				if (msg->data().size() < sizeof(dserver_kqchan_call_mach_port_modify_t)) {
-					throw std::invalid_argument("Message buffer was too small for dserver_kqchan_msgnum_mach_port_modify");
-				}
+void DarlingServer::Kqchan::MachPort::_signal(uint64_t count) {
+	if (eventfd_write(_wake.fd(), count) < 0) {
+		// (a count that the client never takes would have to reach 2^64)
+		kqchanMachPortLog.error() << *this << ": Cannot signal the client: " << strerror(errno) << kqchanMachPortLog.endLog;
+	}
+};
 
-				auto modify = reinterpret_cast<dserver_kqchan_call_mach_port_modify_t*>(callhdr);
+void DarlingServer::Kqchan::MachPort::_pushNotification() {
+	if (_number) {
+		_signal(DSERVER_KQCHAN_COUNT_NOTIFY);
+	} else {
+		Kqchan::_pushNotification();
+	}
+};
 
-				_modify(modify->receive_buffer, modify->receive_buffer_size, modify->saved_filter_flags, modify->header.tid);
-			} break;
-
-			case dserver_kqchan_msgnum_mach_port_read:
-			case dserver_kqchan_msgnum_mach_port_read_stack: {
-				if (msg->data().size() < sizeof(dserver_kqchan_call_mach_port_read_t)) {
-					throw std::invalid_argument("Message buffer was too small for dserver_kqchan_call_mach_port_read");
-				}
-
-				auto read = reinterpret_cast<dserver_kqchan_call_mach_port_read_t*>(callhdr);
-
-				_read(read->default_buffer, read->default_buffer_size, read->header.tid,
-					callhdr->number == dserver_kqchan_msgnum_mach_port_read_stack);
-			} break;
-
-			case dserver_kqchan_msgnum_mach_port_arm: {
-				if (msg->data().size() < sizeof(dserver_kqchan_call_mach_port_arm_t)) {
-					throw std::invalid_argument("Message buffer was too small for dserver_kqchan_call_mach_port_arm");
-				}
-
-				auto arm = reinterpret_cast<dserver_kqchan_call_mach_port_arm_t*>(callhdr);
-
-				_arm(arm->shared_state, arm->default_buffer, arm->default_buffer_size, arm->header.tid);
-			} break;
-
-			case dserver_kqchan_msgnum_mach_port_detach: {
-				_detach();
-			} break;
-
-			default:
-				throw std::invalid_argument("Unknown/invalid kqchan msgnum");
+void DarlingServer::Kqchan::MachPort::_answerRead(const dserver_kqchan_reply_mach_port_read_t& reply) {
+	if (_number) {
+		if (reply.header.code == 0xdead) {
+			_signal(DSERVER_KQCHAN_COUNT_EMPTY);
+			return;
 		}
+		// the count comes after the event: who sees the one sees the other
+		auto process = _process.lock();
+		bool written = process && !_imageGone && process->writeMemory(_sharedState + offsetof(dserver_kqchan_mach_port_block_t, event), &reply, sizeof(reply));
+		_signal(written ? DSERVER_KQCHAN_COUNT_ANSWER : DSERVER_KQCHAN_COUNT_FAILED);
+		return;
+	}
+	Message msg(sizeof(reply), 0);
+	memcpy(msg.data().data(), &reply, sizeof(reply));
+	_outbox.push(std::move(msg));
+};
+
+// from here on the client may free the memory it gave us
+void DarlingServer::Kqchan::MachPort::_answerDetach() {
+	if (_number) {
+		_signal(DSERVER_KQCHAN_COUNT_ANSWER);
+		// no hang-up will tell us that the client is done
+		if (auto process = _process.lock()) {
+			process->unregisterKqchan(shared_from_this());
+		}
+		return;
+	}
+	Message msg(sizeof(dserver_kqchan_reply_mach_port_detach_t), 0);
+	auto detachReply = reinterpret_cast<dserver_kqchan_reply_mach_port_detach_t*>(msg.data().data());
+	detachReply->header.number = dserver_kqchan_msgnum_mach_port_detach;
+	detachReply->header.code = 0;
+	_outbox.push(std::move(msg));
+};
+
+void DarlingServer::Kqchan::MachPort::_request(const dserver_kqchan_callhdr_t* callhdr, size_t size) {
+	if (size < sizeof(dserver_kqchan_callhdr_t)) {
+		throw std::invalid_argument("Message buffer was too small for kqchan call header");
+	}
+
+	switch (callhdr->number) {
+		case dserver_kqchan_msgnum_mach_port_modify: {
+			if (size < sizeof(dserver_kqchan_call_mach_port_modify_t)) {
+				throw std::invalid_argument("Message buffer was too small for dserver_kqchan_msgnum_mach_port_modify");
+			}
+
+			auto modify = reinterpret_cast<const dserver_kqchan_call_mach_port_modify_t*>(callhdr);
+
+			_modify(modify->receive_buffer, modify->receive_buffer_size, modify->saved_filter_flags, modify->header.tid);
+		} break;
+
+		case dserver_kqchan_msgnum_mach_port_read:
+		case dserver_kqchan_msgnum_mach_port_read_stack: {
+			if (size < sizeof(dserver_kqchan_call_mach_port_read_t)) {
+				throw std::invalid_argument("Message buffer was too small for dserver_kqchan_call_mach_port_read");
+			}
+
+			auto read = reinterpret_cast<const dserver_kqchan_call_mach_port_read_t*>(callhdr);
+
+			_read(read->default_buffer, read->default_buffer_size, read->header.tid,
+				callhdr->number == dserver_kqchan_msgnum_mach_port_read_stack);
+		} break;
+
+		case dserver_kqchan_msgnum_mach_port_arm: {
+			if (size < sizeof(dserver_kqchan_call_mach_port_arm_t)) {
+				throw std::invalid_argument("Message buffer was too small for dserver_kqchan_call_mach_port_arm");
+			}
+
+			auto arm = reinterpret_cast<const dserver_kqchan_call_mach_port_arm_t*>(callhdr);
+
+			_arm(arm->shared_state, arm->default_buffer, arm->default_buffer_size, arm->header.tid);
+		} break;
+
+		case dserver_kqchan_msgnum_mach_port_detach: {
+			_detach();
+		} break;
+
+		default:
+			throw std::invalid_argument("Unknown/invalid kqchan msgnum");
 	}
 };
 
@@ -458,12 +550,16 @@ void DarlingServer::Kqchan::MachPort::_modify(uint64_t receiveBuffer, uint64_t r
 
 	auto thread = *maybeThread;
 
-	{
+	if (!_number) {
 		// A notification our peer received while it waited for this reply, it skipped (it can't tell it from one sent
 		// before the request). So, as for a read, let a new one be sent, but only after the reply: with the reply,
-		// we check for events again (`_checkForEventsAsyncFactory`), so the skipped notification is sent anew.
+		// we check for events again (`_checkForEventsAsyncFactory`), so the skipped notification is sent anew. While an event is
+		// received for the peer, `_finishMemoryOperation()` decides that: a second one would go to the same buffer.
+		// (A peer without a socket skips nothing.)
 		std::unique_lock lock(_notificationMutex);
-		_canSendNotification = true;
+		if (_memoryOperations == 0) {
+			_canSendNotification = true;
+		}
 		_deferNotification = true;
 	}
 
@@ -474,6 +570,11 @@ void DarlingServer::Kqchan::MachPort::_modify(uint64_t receiveBuffer, uint64_t r
 		Thread::currentThread()->impersonate(thread);
 		dtape_kqchan_mach_port_modify(self->_dtapeKqchan, receiveBuffer, receiveBufferSize, savedFilterFlags);
 		Thread::currentThread()->impersonate(nullptr);
+
+		if (self->_number) {
+			self->_signal(DSERVER_KQCHAN_COUNT_ANSWER);
+			return;
+		}
 
 		Message msg(sizeof(dserver_kqchan_reply_mach_port_modify_t), 0, self->_checkForEventsAsyncFactory());
 
@@ -522,33 +623,29 @@ void DarlingServer::Kqchan::MachPort::_read(uint64_t defaultBuffer, uint64_t def
 
 	auto self = shared_from_this();
 	Thread::kernelAsync([self, thread, defaultBuffer, defaultBufferSize, armed, stackData]() {
-		Message msg(sizeof(dserver_kqchan_reply_mach_port_read_t), 0);
-
 		kqchanMachPortLog.debug() << *self << ": handling read request in microthread" << kqchanMachPortLog.endLog;
 
-		auto reply = reinterpret_cast<dserver_kqchan_reply_mach_port_read_t*>(msg.data().data());
-
-		reply->header.code = 0;
-		reply->header.number = stackData ? dserver_kqchan_msgnum_mach_port_read_stack : dserver_kqchan_msgnum_mach_port_read;
+		dserver_kqchan_reply_mach_port_read_t reply = {};
+		reply.header.number = stackData ? dserver_kqchan_msgnum_mach_port_read_stack : dserver_kqchan_msgnum_mach_port_read;
 
 		bool reopen = false;
 		bool awaitRead = false;
 
-		if (!thread->fillMachPortChannel(self->_dtapeKqchan, reply, defaultBuffer, defaultBufferSize, stackData)) {
+		if (!thread->fillMachPortChannel(self->_dtapeKqchan, &reply, defaultBuffer, defaultBufferSize, stackData)) {
 			kqchanMachPortLog.debug() << *self << ": no events to read" << kqchanMachPortLog.endLog;
-			reply->header.code = 0xdead;
+			reply.header.code = 0xdead;
 			reopen = true;
-		} else if ((reply->kev.flags & kqchanEventVanished) == 0) {
+		} else if ((reply.kev.flags & kqchanEventVanished) == 0) {
 			if (armed && dtape_kqchan_mach_port_has_events(self->_dtapeKqchan)) {
 				// see DSERVER_KQCHAN_MACH_PORT_MORE
-				reply->header.code = DSERVER_KQCHAN_MACH_PORT_MORE;
+				reply.header.code = DSERVER_KQCHAN_MACH_PORT_MORE;
 				awaitRead = true;
 			} else {
 				reopen = true;
 			}
 		}
 
-		self->_outbox.push(std::move(msg));
+		self->_answerRead(reply);
 
 		self->_finishMemoryOperation(reopen, awaitRead);
 	});
@@ -590,11 +687,7 @@ void DarlingServer::Kqchan::MachPort::_detach() {
 	}
 
 	if (reply) {
-		Message msg(sizeof(dserver_kqchan_reply_mach_port_detach_t), 0);
-		auto detachReply = reinterpret_cast<dserver_kqchan_reply_mach_port_detach_t*>(msg.data().data());
-		detachReply->header.number = dserver_kqchan_msgnum_mach_port_detach;
-		detachReply->header.code = 0;
-		_outbox.push(std::move(msg));
+		_answerDetach();
 	}
 };
 
@@ -621,11 +714,7 @@ void DarlingServer::Kqchan::MachPort::_finishMemoryOperation(bool reopen, bool a
 	}
 
 	if (sendDetachReply) {
-		Message msg(sizeof(dserver_kqchan_reply_mach_port_detach_t), 0);
-		auto detachReply = reinterpret_cast<dserver_kqchan_reply_mach_port_detach_t*>(msg.data().data());
-		detachReply->header.number = dserver_kqchan_msgnum_mach_port_detach;
-		detachReply->header.code = 0;
-		_outbox.push(std::move(msg));
+		_answerDetach();
 	}
 
 	// a message may have arrived while notifications were held back
@@ -649,13 +738,7 @@ void DarlingServer::Kqchan::MachPort::_notify() {
 		kqchanMachPortLog.debug() << *this << ": sending notification " << _notificationCount << kqchanMachPortLog.endLog;
 
 		lock.unlock(); // the outbox has its own lock
-
-		Message msg(sizeof(dserver_kqchan_call_notification_t), 0);
-		auto notification = reinterpret_cast<dserver_kqchan_call_notification_t*>(msg.data().data());
-		notification->header.number = dserver_kqchan_msgnum_notification;
-		notification->header.pid = 0;
-		notification->header.tid = 0;
-		_outbox.push(std::move(msg));
+		_pushNotification();
 		return;
 	}
 
@@ -711,6 +794,7 @@ void DarlingServer::Kqchan::MachPort::_processInline() {
 	bool reopen = false;
 	bool awaitRead = false;
 	bool send = true;
+	uint64_t count = 0; // for a channel without a socket
 
 	auto proc = _process.lock();
 	std::shared_ptr<Thread> thread = nullptr;
@@ -737,7 +821,9 @@ void DarlingServer::Kqchan::MachPort::_processInline() {
 
 	// process the knote now only if a thread of the client waits for it (see dserver_kqchan_mach_port_shared_t);
 	// otherwise, the client reads the event when it next looks at the channel.
-	uint32_t arming = readArming();
+	// A socket hangs up when the program is replaced. Without one the addresses below could be another program's: nothing is
+	// read or written while an exec is under way. (If it fails, the client reads the event.)
+	uint32_t arming = (_number && (!proc || proc->execPending())) ? 0 : readArming();
 
 	if (arming != 0 && arming == lastArming) {
 		// we already processed the knote during this wait; the client may still be returning that event.
@@ -763,6 +849,7 @@ void DarlingServer::Kqchan::MachPort::_processInline() {
 			std::unique_lock lock(_notificationMutex);
 			sequence = ++_sequence;
 		}
+		count = DSERVER_KQCHAN_COUNT_STEP;
 
 		if (kqchanMachPortWriteShared(*proc, sharedState, offsetof(dserver_kqchan_mach_port_shared_t, sequence), sequence)) {
 			std::atomic_thread_fence(std::memory_order_seq_cst);
@@ -796,7 +883,25 @@ void DarlingServer::Kqchan::MachPort::_processInline() {
 		}
 	}
 
-	if (send) {
+	if (send && _number) {
+		if (event->kind == dserver_kqchan_mach_port_event_processed) {
+			dserver_kqchan_reply_mach_port_read_t inlineEvent = {};
+			inlineEvent.header.code = event->flags & DSERVER_KQCHAN_MACH_PORT_MORE;
+			memcpy(&inlineEvent.kev, &event->kev, sizeof(inlineEvent.kev));
+			if (_imageGone) {
+				// the message went with the program it was for
+			} else if (proc->writeMemory(sharedState + offsetof(dserver_kqchan_mach_port_block_t, event), &inlineEvent, sizeof(inlineEvent))) {
+				count |= DSERVER_KQCHAN_COUNT_PROCESSED;
+			} else if (!proc->isDead() && !proc->execPending() && !_imageGone) {
+				// the port no longer has the message
+				kqchanMachPortLog.error() << *this << ": Cannot write a processed event; ending the process" << kqchanMachPortLog.endLog;
+				kill(proc->id(), SIGKILL);
+			}
+		} else if (event->kind == dserver_kqchan_mach_port_event_unprocessed) {
+			count |= DSERVER_KQCHAN_COUNT_NOTIFY;
+		}
+		_signal(count);
+	} else if (send) {
 		event->sequence = sequence;
 		kqchanMachPortLog.debug() << *this << ": sending event " << sequence << " of kind " << event->kind << kqchanMachPortLog.endLog;
 		_outbox.push(std::move(msg));

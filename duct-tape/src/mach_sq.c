@@ -161,6 +161,7 @@ static dtape_sq_slot_t* sq_next_slot_locked(dtape_sq_region_t* region)
 		region->slots[i].index = i;
 		region->slots[i].next_free = UINT32_MAX;
 		ipc_kmsg_queue_init(&region->slots[i].tokens);
+		dsq_slot_init(&region->view, i);
 		region->free_slot = i;
 	}
 	return region->free_slot != UINT32_MAX ? &region->slots[region->free_slot] : NULL;

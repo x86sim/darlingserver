@@ -112,6 +112,7 @@ Kqchan::Kqchan(std::shared_ptr<DarlingServer::Process> process): _debugID(0), _p
 Kqchan::~Kqchan() {};
 uintptr_t Kqchan::_idForProcess() const { return 0; };
 void Kqchan::_processMessages() {};
+void Kqchan::_pushNotification() {};
 std::shared_ptr<Kqchan> Kqchan::sharedFromRoot() { return nullptr; };
 void Kqchan::logToStream(Log::Stream& stream) const { stream << "[kq]"; };
 

@@ -545,21 +545,22 @@ void dsq_region_init(const dsq_view_t* v)
 	s->hdr.s_size = (uint32_t) DSQ_S_SIZE;
 	s->hdr.q_size = (uint32_t) DSQ_Q_SIZE;
 
-	for (uint32_t i = 0; i < DSQ_SLOTS; i++)
-	{
-		q->slots[i].head = DSQ_H_MAKE(0, true, DSQ_NONE, 0);
-		q->slots[i].deq = DSQ_D_MAKE(0, 0);
-		for (uint32_t k = 0; k < DSQ_HINTS; k++)
-			q->slots[i].hint[k] = DSQ_NONE;
-		s->slots[i].set_slot = DSQ_NONE;
-	}
-
 	for (uint32_t i = 0; i < DSQ_TNODES; i++)
 		q->free_next[i] = (uint16_t) (i + 1 < DSQ_TNODES ? i + 1 : DSQ_NONE);
 	q->free_top = 0;
 	q->returned_top = DSQ_NONE;
 
 	__atomic_thread_fence(__ATOMIC_RELEASE);
+}
+
+void dsq_slot_init(const dsq_view_t* v, uint32_t slot)
+{
+	dsq_q_slot_t* qs = &v->q->slots[slot];
+
+	for (uint32_t k = 0; k < DSQ_HINTS; k++)
+		qs->hint[k] = DSQ_NONE;
+	v->s->slots[slot].set_slot = DSQ_NONE;
+	__atomic_store_n(&qs->head, DSQ_H_MAKE(0, true, DSQ_NONE, 0), __ATOMIC_RELEASE);
 }
 
 uint32_t dsq_slot_open(const dsq_view_t* v, uint32_t slot, uint32_t seqno)

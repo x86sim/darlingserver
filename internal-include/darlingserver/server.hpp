@@ -70,6 +70,8 @@ namespace DarlingServer {
 		bool _spinAlways = false;
 		uint64_t _callArrivalNs = 0; // when the calls of this turn of the main loop came in; 0: none did
 		uint64_t _lastCallNs = 0;
+		uint64_t _wakesSinceTrim = 0;
+		uint64_t _trimmedNs = 0;
 		uint64_t _gapAverageNs = 0;
 		bool _spinArmed = false;
 		bool _spinBackedOff = false;

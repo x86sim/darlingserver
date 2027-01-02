@@ -35,6 +35,7 @@
 #include <sys/eventfd.h>
 #include <sstream>
 #include <darlingserver/duct-tape.h>
+#include <malloc.h>
 #include <sys/timerfd.h>
 #include <sys/mman.h>
 #include <sys/syscall.h>
@@ -1058,7 +1059,21 @@ void DarlingServer::Server::start() {
 		// the timeout is -1 only while `_canWrite` is true, and the eventfd is armed whenever `_canWrite` is (the arming
 		// block above), so a state-dump wake-up can always interrupt this wait; do not arm it while unwritable, that would
 		// spin the loop on outbox notifications
-		int ret = epoll_wait(_epollFD, events, 16, spinning ? 0 : sendRetryMs);
+		//
+		// x86Sim: after a start, half of the heap was memory that had been freed (14 of 25 MB with an iPhone simulator). When there
+		// was enough work since the last time and no call comes for a moment, give back what can be given (a few ms).
+		static constexpr uint64_t trimAfterWakes = 20000;
+		static constexpr uint64_t trimAfterNs = 30'000'000'000;
+		static constexpr int trimQuietMs = 20;
+		const bool trimDue = !spinning && sendRetryMs < 0 && _wakesSinceTrim >= trimAfterWakes && monotonicNs() - _trimmedNs >= trimAfterNs;
+		int ret = epoll_wait(_epollFD, events, 16, spinning ? 0 : trimDue ? trimQuietMs : sendRetryMs);
+
+		if (ret == 0 && trimDue) {
+			malloc_trim(0);
+			_wakesSinceTrim = 0;
+			_trimmedNs = monotonicNs();
+			continue;
+		}
 
 		if (!spinning && sendRetryMs >= 0) {
 			// retry on every wake-up, not only on a timeout: other events can come more often than the retry time
@@ -1085,6 +1100,7 @@ void DarlingServer::Server::start() {
 			throw std::system_error(errno, std::generic_category(), "Failed to wait on epoll context");
 		}
 
+		++_wakesSinceTrim;
 		for (size_t i = 0; i < ret; ++i) {
 			struct epoll_event* event = &events[i];
 

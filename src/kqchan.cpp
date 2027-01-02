@@ -11,6 +11,7 @@
 #include <atomic>
 #include <cstddef>
 #include <cstring>
+#include <utility>
 
 extern "C" void x86sim_rpcstat_slot(unsigned slot); // x86Sim (Speed 36): call.cpp counters
 static DarlingServer::Log kqchanLog("kqchan");
@@ -252,6 +253,16 @@ void DarlingServer::Kqchan::_stopMonitoring(std::shared_ptr<Monitor> socketMonit
 	}
 };
 
+void DarlingServer::Kqchan::_pushNotification() {
+	Message msg(sizeof(dserver_kqchan_call_notification_t), 0);
+
+	auto notification = reinterpret_cast<dserver_kqchan_call_notification_t*>(msg.data().data());
+	notification->header.number = dserver_kqchan_msgnum_notification;
+	notification->header.pid = 0;
+	notification->header.tid = 0;
+	_outbox.push(std::move(msg));
+};
+
 void DarlingServer::Kqchan::_sendNotification() {
 	x86sim_rpcstat_slot(502);
 	std::unique_lock lock(_notificationMutex);
@@ -270,18 +281,11 @@ void DarlingServer::Kqchan::_sendNotification() {
 	// now that we're sending the notification, we shouldn't send another one until our peer acknowledges this one
 	_canSendNotification = false;
 
-	Message msg(sizeof(dserver_kqchan_call_notification_t), 0);
-
-	auto notification = reinterpret_cast<dserver_kqchan_call_notification_t*>(msg.data().data());
-	notification->header.number = dserver_kqchan_msgnum_notification;
-	notification->header.pid = 0;
-	notification->header.tid = 0;
-
 	if (_deferNotification) {
-		_deferredNotification = std::move(msg);
+		_notificationDeferred = true;
 	} else {
 		lock.unlock(); // the outbox has its own lock
-		_outbox.push(std::move(msg));
+		_pushNotification();
 	}
 };
 
@@ -290,12 +294,9 @@ void DarlingServer::Kqchan::_sendDeferredNotification() {
 
 	_deferNotification = false;
 
-	if (_deferredNotification) {
-		Message notification(std::move(*_deferredNotification));
-		_deferredNotification = std::nullopt;
-
+	if (std::exchange(_notificationDeferred, false)) {
 		lock.unlock(); // the outbox has its own lock
-		_outbox.push(std::move(notification));
+		_pushNotification();
 	}
 };
 
@@ -649,13 +650,7 @@ void DarlingServer::Kqchan::MachPort::_notify() {
 		kqchanMachPortLog.debug() << *this << ": sending notification " << _notificationCount << kqchanMachPortLog.endLog;
 
 		lock.unlock(); // the outbox has its own lock
-
-		Message msg(sizeof(dserver_kqchan_call_notification_t), 0);
-		auto notification = reinterpret_cast<dserver_kqchan_call_notification_t*>(msg.data().data());
-		notification->header.number = dserver_kqchan_msgnum_notification;
-		notification->header.pid = 0;
-		notification->header.tid = 0;
-		_outbox.push(std::move(msg));
+		_pushNotification();
 		return;
 	}
 

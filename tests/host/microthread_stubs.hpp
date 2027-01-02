@@ -110,7 +110,7 @@ struct Thread: std::enable_shared_from_this<Thread> {
 	int _tid = 1, _nstid = 1;
 	std::shared_mutex _rwlock;
 	StackPool::Stack _stack;
-	ucontext_t _resumeContext{}, _topContext{}, _syscallReturnHereDuringInterrupt{};
+	ucontext_t *_resumeContext = nullptr, *_topContext = nullptr, *_syscallReturnHereDuringInterrupt = nullptr;
 	std::function<void()> _continuationCallback, _currentContinuation;
 	std::function<void()> _interruptedContinuation;
 	libsimple_lock_t* _unlockMeWhenSuspending = nullptr;

@@ -1987,7 +1987,7 @@ void DarlingServer::Call::InterruptExit::processCall() {
 
 	_sendReply(0);
 
-	std::deque<Message> savedReplies;
+	std::list<Message> savedReplies;
 	{
 		std::unique_lock lock(thread->_rwlock);
 

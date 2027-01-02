@@ -1832,14 +1832,34 @@ static uint64_t x86sim_frozen_now(void) {
 // Kept snapshots that nobody maps any more and nobody asked for lately go: lsd's store changes some ten times in a phone's
 // boot, and the 7 old versions, 58 MB, stayed for good. The kept descriptor and the ones handed out are opens of their
 // own, which the kernel counts: it grants a write lease only to a file's single open, and a mapping holds the open it
-// was made from. (Closing ends the lease.) Where the kernel grants none even for a file that only we have open, the last 8 stay.
+// was made from. Where the kernel grants none even for a file that only we have open, the last 8 stay.
 #define X86SIM_FROZEN_KEEP_NS (10ULL * 1000 * 1000 * 1000)
+// No more than this many that nobody maps, however fast new ones come, and a send is compared with no more of its size
+#define X86SIM_FROZEN_RECENT 8
+static bool x86sim_frozen_unmapped(int fd) {
+	if (fcntl(fd, F_SETLEASE, F_WRLCK) != 0) {
+		return false;
+	}
+	fcntl(fd, F_SETLEASE, F_UNLCK);
+	return true;
+}
+// The kept snapshot last used before `before`, of `size` bytes (0: of any size), or -1: from the newest to the oldest
+static int x86sim_frozen_before(uint64_t before, uint64_t size) {
+	int at = -1;
+	for (int i = 0; i < x86sim_frozen_slots; i++) {
+		if (x86sim_frozen[i].used && x86sim_frozen[i].used < before && (!size || x86sim_frozen[i].size == size) &&
+			(at < 0 || x86sim_frozen[i].used > x86sim_frozen[at].used)) {
+			at = i;
+		}
+	}
+	return at;
+}
 static void x86sim_frozen_sweep(uint64_t now) {
 	if (!dtape_mutex_try_lock(&frozen_lock)) {
 		return; // one is being compared or made: at the next tick
 	}
 	for (int i = 0; i < x86sim_frozen_slots; i++) {
-		if (x86sim_frozen[i].used && now > x86sim_frozen[i].used + X86SIM_FROZEN_KEEP_NS && fcntl(x86sim_frozen[i].fd, F_SETLEASE, F_WRLCK) == 0) {
+		if (x86sim_frozen[i].used && now > x86sim_frozen[i].used + X86SIM_FROZEN_KEEP_NS && x86sim_frozen_unmapped(x86sim_frozen[i].fd)) {
 			close(x86sim_frozen[i].fd);
 			x86sim_frozen[i].used = 0;
 		}
@@ -1856,14 +1876,12 @@ static int x86sim_frozen_fd(const uint8_t* src, uint64_t size) {
 	}
 	int result = -1;
 	dtape_mutex_lock(&frozen_lock);
-	int victim = 0;
-	for (int i = 0; i < x86sim_frozen_slots && result < 0; i++) {
-		if (x86sim_frozen[i].used < x86sim_frozen[victim].used) {
-			victim = i;
-		}
-		if (!x86sim_frozen[i].used || x86sim_frozen[i].size != size || x86sim_frozen[i].fp != fp) {
+	for (int i = x86sim_frozen_before(UINT64_MAX, size), compared = 0; i >= 0 && result < 0 && compared < X86SIM_FROZEN_RECENT;
+		i = x86sim_frozen_before(x86sim_frozen[i].used, size)) {
+		if (x86sim_frozen[i].fp != fp) {
 			continue;
 		}
+		compared++;
 		const void* snap = mmap(NULL, size, PROT_READ, MAP_SHARED, x86sim_frozen[i].fd, 0);
 		if (snap != MAP_FAILED) {
 			if (memcmp(snap, src, size) == 0) {
@@ -1874,6 +1892,21 @@ static int x86sim_frozen_fd(const uint8_t* src, uint64_t size) {
 		}
 	}
 	if (result < 0) {
+		for (int i = x86sim_frozen_before(UINT64_MAX, 0), unmapped = 1; i >= 0; i = x86sim_frozen_before(x86sim_frozen[i].used, 0)) {
+			if (x86sim_frozen_unmapped(x86sim_frozen[i].fd) && ++unmapped > X86SIM_FROZEN_RECENT) {
+				close(x86sim_frozen[i].fd);
+				x86sim_frozen[i].fd = -1;
+			}
+		}
+		int victim = 0;
+		for (int i = x86sim_frozen_slots - 1; i >= 0; i--) {
+			if (x86sim_frozen[i].fd < 0) {
+				x86sim_frozen[i].used = 0; // (only now: the walk goes by it)
+			}
+			if (x86sim_frozen[i].used <= x86sim_frozen[victim].used) {
+				victim = i;
+			}
+		}
 		uint64_t rounded = (size + 0xfff) & ~0xfffull;
 		int fd = x86sim_memfd("darling-frozen-copy", rounded);
 		void* dst = MAP_FAILED;
@@ -1886,8 +1919,7 @@ static int x86sim_frozen_fd(const uint8_t* src, uint64_t size) {
 			int kept = x86sim_reopen_readonly(fd);
 			if (kept >= 0) {
 				if (!x86sim_frozen_slots) {
-					x86sim_frozen_slots = fcntl(kept, F_SETLEASE, F_WRLCK) == 0 ? X86SIM_FROZEN_MAX : 8;
-					fcntl(kept, F_SETLEASE, F_UNLCK);
+					x86sim_frozen_slots = x86sim_frozen_unmapped(kept) ? X86SIM_FROZEN_MAX : X86SIM_FROZEN_RECENT;
 				}
 				if (x86sim_frozen[victim].used) {
 					close(x86sim_frozen[victim].fd);
@@ -1912,14 +1944,9 @@ static int x86sim_frozen_fd(const uint8_t* src, uint64_t size) {
 static int x86sim_frozen_match(vm_map_t map, uintptr_t start, uint64_t size) {
 	int result = -1;
 	dtape_mutex_lock(&frozen_lock);
-	for (uint64_t before = UINT64_MAX; result < 0;) {
-		int at = -1;
-		for (int i = 0; i < x86sim_frozen_slots; i++) {
-			if (x86sim_frozen[i].used && x86sim_frozen[i].size == size && x86sim_frozen[i].used < before &&
-				(at < 0 || x86sim_frozen[i].used > x86sim_frozen[at].used)) {
-				at = i;
-			}
-		}
+	uint64_t before = UINT64_MAX;
+	for (int compared = 0; result < 0 && compared < X86SIM_FROZEN_RECENT; compared++) {
+		int at = x86sim_frozen_before(before, size);
 		if (at < 0) {
 			break;
 		}

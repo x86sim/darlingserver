@@ -8,6 +8,7 @@
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
@@ -22,6 +23,18 @@ static dtape_mutex_t frozen_lock;
 static bool dtape_mutex_try_lock(dtape_mutex_t* mutex) { return !mutex->held && (mutex->held = true); }
 static void dtape_mutex_lock(dtape_mutex_t* mutex) { mutex->held = true; }
 static void dtape_mutex_unlock(dtape_mutex_t* mutex) { mutex->held = false; }
+
+// the sending task is this process
+typedef void* vm_map_t;
+#define KERN_SUCCESS 0
+#define X86SIM_MSTAT(slot)
+static uint64_t compared_bytes;
+static int copyinmap(vm_map_t map, uintptr_t from, void* to, size_t size) {
+	(void)map;
+	compared_bytes += size;
+	memcpy(to, (const void*)from, size);
+	return KERN_SUCCESS;
+}
 
 static uint64_t clock_ns = 1000;
 static uint64_t mach_absolute_time(void) { return clock_ns; }
@@ -118,6 +131,34 @@ int main(void) {
 	check(status == 0, "the receiver's own write and the copy's bytes were both there to the end");
 	sweep_later();
 	check(kept() == 0 && x86sim_frozen_slots == X86SIM_FROZEN_MAX, "the copy goes after its last receiver");
+
+	// a sender of ever new large messages that nobody keeps: the last 8 stay, not all it sent in the last 10 s
+	for (int i = 0; i < 40; i++) {
+		memset(data, 100 + i, SIZE);
+		close(x86sim_frozen_fd(data, SIZE));
+	}
+	check(kept() == 8, "of copies that nobody maps only the last 8 are kept, however fast they come");
+
+	// many mapped ones of one size that differ only near the end, where the fingerprint does not look
+	int held[30];
+	memset(data, 3, SIZE);
+	for (int i = 0; i < 30; i++) {
+		data[SIZE - 5000] = (uint8_t)(50 + i);
+		held[i] = x86sim_frozen_fd(data, SIZE);
+	}
+	check(kept() >= 30, "copies that are mapped all stay");
+	data[SIZE - 5000] = 200;
+	compared_bytes = 0;
+	check(x86sim_frozen_match(NULL, (uintptr_t)data, SIZE) < 0 && compared_bytes <= 8ull * SIZE, "a send is compared with no more than 8 copies of its size");
+	data[SIZE - 5000] = (uint8_t)(50 + 29);
+	fd = x86sim_frozen_match(NULL, (uintptr_t)data, SIZE);
+	check(fd >= 0 && inode(fd) == inode(held[29]), "and still finds the one sent last");
+	close(fd);
+	for (int i = 0; i < 30; i++) {
+		close(held[i]);
+	}
+	sweep_later();
+	check(kept() == 0, "they all go once nobody maps them");
 
 	// a kernel without leases cannot say who maps a copy: no more than 8 are kept
 	x86sim_frozen_slots = 0;

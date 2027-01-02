@@ -1805,6 +1805,9 @@ int main(int argc, char** argv) {
 	// this is done only here, after launchd's process has been created, because an ignored
 	// SIGPIPE survives execve() and launchd (and every process it spawns) must start with the default.
 	signal(SIGPIPE, SIG_IGN);
+	// the same for SIGIO: the kernel sends it when somebody opens a file while we hold a lease on it (duct-tape's memory.c
+	// takes one for a moment, to see whether a frozen copy is still mapped)
+	signal(SIGIO, SIG_IGN);
 
 	// SIGUSR1 logs the state of every thread (and, in a sanitizer build, also runs the leak check)
 	struct sigaction state_dump_action;

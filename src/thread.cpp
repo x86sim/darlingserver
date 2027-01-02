@@ -672,14 +672,14 @@ void DarlingServer::Thread::microthreadWorker() {
 #if DSERVER_ASAN
 		__sanitizer_start_switch_fiber(NULL, self->_stack.base, self->_stack.size);
 #endif
-		setcontext(&self->_syscallReturnHereDuringInterrupt);
+		setcontext(self->_syscallReturnHereDuringInterrupt);
 	} else {
 #if DSERVER_ASAN
 		// we're exiting normally, so we might not re-enter this microthread; tell ASAN to drop the fake stack
 		__sanitizer_start_switch_fiber(NULL, self->_asanOldStackBottom, self->_asanOldStackSize);
 #endif
 
-		setcontext(&self->_topContext);
+		setcontext(self->_topContext);
 	}
 	__builtin_unreachable();
 };
@@ -708,13 +708,13 @@ void DarlingServer::Thread::microthreadContinuation() {
 		}
 		__sanitizer_start_switch_fiber(NULL, handlerStack->base, handlerStack->size);
 #endif
-		setcontext(&self->_syscallReturnHereDuringInterrupt);
+		setcontext(self->_syscallReturnHereDuringInterrupt);
 	} else {
 #if DSERVER_ASAN
 		// see microthreadWorker()
 		__sanitizer_start_switch_fiber(NULL, self->_asanOldStackBottom, self->_asanOldStackSize);
 #endif
-		setcontext(&self->_topContext);
+		setcontext(self->_topContext);
 	}
 	__builtin_unreachable();
 };
@@ -768,7 +768,9 @@ void DarlingServer::Thread::doWork() {
 
 	_runningCondvar.notify_all();
 
-	getcontext(&_topContext);
+	ucontext_t topContext;
+	_topContext = &topContext;
+	getcontext(&topContext);
 
 	if (returningToThreadTop) {
 		// someone jumped back to the top of the microthread
@@ -796,6 +798,7 @@ void DarlingServer::Thread::doWork() {
 	} else {
 		returningToThreadTop = true;
 
+		ucontext_t newContext;
 		_rwlock.lock();
 
 		if (!_pendingCallOverride && _pendingCall && _pendingCall->number() == Call::Number::InterruptEnter) {
@@ -833,7 +836,7 @@ void DarlingServer::Thread::doWork() {
 			}
 			// we were in the middle of processing a call and we need to resume now
 			_suspended = false;
-			_resumeContext.uc_link = &_topContext;
+			const ucontext_t* resumeContext = _resumeContext;
 			_rwlock.unlock();
 
 			if (_continuationCallback) {
@@ -841,12 +844,13 @@ void DarlingServer::Thread::doWork() {
 				assert(!_stack.isValid());
 				stackPool.allocate(_stack);
 
-				// we also ahve to set up the resume context properly with the new stack
-				_resumeContext.uc_stack.ss_sp = _stack.base;
-				_resumeContext.uc_stack.ss_size = _stack.size;
-				_resumeContext.uc_stack.ss_flags = 0;
-				_resumeContext.uc_link = &_topContext;
-				makecontext(&_resumeContext, microthreadContinuation, 0);
+				getcontext(&newContext);
+				newContext.uc_stack.ss_sp = _stack.base;
+				newContext.uc_stack.ss_size = _stack.size;
+				newContext.uc_stack.ss_flags = 0;
+				newContext.uc_link = &topContext;
+				makecontext(&newContext, microthreadContinuation, 0);
+				resumeContext = &newContext;
 			} else {
 				// otherwise, we expect to have a valid stack to continue where we left off
 				assert(_stack.isValid());
@@ -856,7 +860,7 @@ void DarlingServer::Thread::doWork() {
 			__sanitizer_start_switch_fiber(&_asanOldFakeStack, _stack.base, _stack.size);
 #endif
 
-			setcontext(&_resumeContext);
+			setcontext(resumeContext);
 		} else {
 			if (!_pendingCall) {
 				// if we don't actually have a pending call, we have nothing to do
@@ -872,12 +876,11 @@ void DarlingServer::Thread::doWork() {
 
 			stackPool.allocate(_stack);
 
-			ucontext_t newContext;
 			getcontext(&newContext);
 			newContext.uc_stack.ss_sp = _stack.base;
 			newContext.uc_stack.ss_size = _stack.size;
 			newContext.uc_stack.ss_flags = 0;
-			newContext.uc_link = &_topContext;
+			newContext.uc_link = &topContext;
 			makecontext(&newContext, microthreadWorker, 0);
 
 #if DSERVER_ASAN
@@ -966,7 +969,10 @@ doneWorking:
 
 	_unlockMeWhenSuspending = unlockMe;
 
-	getcontext(&_resumeContext);
+	// back to the earlier one once resumed: in an interrupt's handler it is the interrupted call's
+	ucontext_t resumeContext;
+	ucontext_t* earlierContext = std::exchange(_resumeContext, &resumeContext);
+	getcontext(&resumeContext);
 
 	_rwlock.lock();
 	if (_suspended) {
@@ -984,7 +990,7 @@ doneWorking:
 		__sanitizer_start_switch_fiber((_continuationCallback) ? nullptr : &_asanOldFakeStack, _asanOldStackBottom, _asanOldStackSize);
 #endif
 
-		setcontext(&_topContext);
+		setcontext(_topContext);
 		__builtin_unreachable();
 	} else {
 		// we've been resumed
@@ -993,6 +999,7 @@ doneWorking:
 		// if we do, that means that doWork() failed to do its job for the continuation case
 		assert(!_continuationCallback);
 
+		_resumeContext = earlierContext;
 		_rwlock.unlock();
 
 #if DSERVER_ASAN
@@ -1060,7 +1067,6 @@ void DarlingServer::Thread::setupKernelThread(std::function<void()> startupCallb
 	std::unique_lock lock(_rwlock);
 	_continuationCallback = startupCallback;
 	_suspended = true;
-	getcontext(&_resumeContext);
 };
 
 void DarlingServer::Thread::releaseCurrentContinuation() {
@@ -1151,7 +1157,7 @@ void DarlingServer::Thread::syscallReturn(int resultCode) {
 			__sanitizer_start_switch_fiber(nullptr, self->_stack.base, self->_stack.size);
 		}
 #endif
-		setcontext(&self->_syscallReturnHereDuringInterrupt);
+		setcontext(self->_syscallReturnHereDuringInterrupt);
 		__builtin_unreachable();
 	}
 
@@ -1159,7 +1165,7 @@ void DarlingServer::Thread::syscallReturn(int resultCode) {
 #if DSERVER_ASAN
 	__sanitizer_start_switch_fiber(nullptr, self->_asanOldStackBottom, self->_asanOldStackSize);
 #endif
-	setcontext(&self->_topContext);
+	setcontext(self->_topContext);
 	__builtin_unreachable();
 };
 
@@ -2499,7 +2505,7 @@ void DarlingServer::Thread::jumpToResume(void* stack, size_t stackSize) {
 #if DSERVER_ASAN
 	__sanitizer_start_switch_fiber(&_asanOldFakeStack, stack, stackSize);
 #endif
-	setcontext(&_resumeContext);
+	setcontext(_resumeContext);
 	__builtin_unreachable();
 };
 
@@ -2727,7 +2733,9 @@ void DarlingServer::Thread::_handleInterruptEnterForCurrentThread(bool transpare
 	dtape_thread_sigexc_enter(self->_dtapeThread, transparent);
 
 	self->_didSyscallReturnDuringInterrupt = false;
-	getcontext(&self->_syscallReturnHereDuringInterrupt);
+	ucontext_t syscallReturnHere;
+	self->_syscallReturnHereDuringInterrupt = &syscallReturnHere;
+	getcontext(&syscallReturnHere);
 
 	if (!self->_didSyscallReturnDuringInterrupt) {
 		if (interrupt.continuation) {

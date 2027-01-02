@@ -670,14 +670,17 @@ bool DarlingServer::MessageQueue::_sendManyLocked(int socket, SendFailures& fail
 
 	while (ret >= 0) {
 		len = 0;
-		for (size_t i = 0; i < _messages.size() && i < sizeof(mmsgs) / sizeof(*mmsgs); ++i) {
-			mmsgs[i].msg_hdr = _messages[i].rawHeader();
-			mmsgs[i].msg_len = 0;
+		for (auto& message: _messages) {
+			if (len == sizeof(mmsgs) / sizeof(*mmsgs)) {
+				break;
+			}
+			mmsgs[len].msg_hdr = message.rawHeader();
+			mmsgs[len].msg_len = 0;
 
 			// some systems report EINVAL when sending to an address filled with null bytes.
-			if (_messages[i].address().isEmpty()) {
-				mmsgs[i].msg_hdr.msg_name = nullptr;
-				mmsgs[i].msg_hdr.msg_namelen = 0;
+			if (message.address().isEmpty()) {
+				mmsgs[len].msg_hdr.msg_name = nullptr;
+				mmsgs[len].msg_hdr.msg_namelen = 0;
 			}
 
 			++len;
@@ -750,19 +753,21 @@ bool DarlingServer::MessageQueue::receiveMany(int socket, bool connected) {
 
 	// the slots outlive the call, so a pass (a call makes one per batch it takes, and a last one that ends in EAGAIN) costs
 	// a new Message only for each message it takes, not for every slot it offers. recvmmsg() fills copies of their
-	// headers, so a slot it didn't fill is as it was made.
-	auto& messages = _receiveSlots;
-	if (messages.empty()) {
-		messages.resize(std::clamp<size_t>(_receiveWidth, 1, sizeof(mmsgs) / sizeof(*mmsgs)));
+	// headers, so a slot it didn't fill is as it was made. All queues a host thread receives for share them: between two
+	// calls they hold nothing, and a phone has some 1700 queues.
+	static thread_local std::vector<Message> messages;
+	const size_t width = std::clamp<size_t>(_receiveWidth, 1, sizeof(mmsgs) / sizeof(*mmsgs));
+	if (messages.size() < width) {
+		messages.resize(width);
 	}
 
 	while (ret >= 0) {
-		for (size_t i = 0; i < messages.size(); ++i) {
+		for (size_t i = 0; i < width; ++i) {
 			mmsgs[i].msg_hdr = messages[i].rawHeader();
 			mmsgs[i].msg_len = 0;
 		}
 
-		ret = recvmmsg(socket, mmsgs, messages.size(), MSG_CMSG_CLOEXEC | MSG_DONTWAIT, nullptr);
+		ret = recvmmsg(socket, mmsgs, width, MSG_CMSG_CLOEXEC | MSG_DONTWAIT, nullptr);
 
 		if (ret < 0) {
 			if (errno == EAGAIN) {
@@ -808,7 +813,7 @@ bool DarlingServer::MessageQueue::receiveMany(int socket, bool connected) {
 		// x86Sim (Speed 32): a short batch means the queue was empty when recvmmsg() looked. The listener is
 		// edge-triggered and a datagram queued after that look raises a new edge, so the extra pass that only ended in
 		// EAGAIN (one syscall per RPC at low load) is not needed.
-		if (!canReadMore || (ret > 0 && (size_t)ret < messages.size())) {
+		if (!canReadMore || (ret > 0 && (size_t)ret < width)) {
 			canReadMore = false;
 			break;
 		}

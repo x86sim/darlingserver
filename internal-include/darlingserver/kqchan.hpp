@@ -3,7 +3,7 @@
 
 #include <memory>
 #include <optional>
-#include <deque>
+#include <list>
 
 #include <darlingserver/monitor.hpp>
 #include <darlingserver/message.hpp>
@@ -42,7 +42,7 @@ namespace DarlingServer {
 		std::mutex _notificationMutex;
 		bool _canSendNotification = true;
 		bool _deferNotification = false;
-		std::optional<Message> _deferredNotification = std::nullopt;
+		bool _notificationDeferred = false; // one is to be sent when the deferral ends
 		std::mutex _sendingMutex;
 		uint64_t _notificationCount = 0;
 		// one-shot timer that calls _sendQueued() again after ENOBUFS or ENOMEM (see MessageQueue::retryTimeoutMs());
@@ -59,6 +59,7 @@ namespace DarlingServer {
 
 		virtual std::shared_ptr<Kqchan> sharedFromRoot();
 
+		void _pushNotification();
 		void _sendNotification();
 		void _sendDeferredNotification();
 
@@ -173,7 +174,7 @@ namespace DarlingServer {
 		pid_t _nspid;
 		uint32_t _flags;
 		std::mutex _mutex;
-		std::deque<Event> _events;
+		std::list<Event> _events;
 		std::weak_ptr<DarlingServer::Process> _targetProcess;
 		bool _attached = false;
 		bool _ready = false; // its socket is set up: events can be announced

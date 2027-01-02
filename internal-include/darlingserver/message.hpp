@@ -24,7 +24,7 @@
 #include <sys/un.h>
 #include <vector>
 #include <cstdint>
-#include <deque>
+#include <list>
 #include <mutex>
 #include <optional>
 #include <functional>
@@ -188,7 +188,9 @@ namespace DarlingServer {
 	 */
 	class MessageQueue {
 	private:
-		std::deque<Message> _messages;
+		// x86Sim: a list takes nothing while it is empty. Every kqueue channel has two queues, and an empty std::deque holds
+		// room for a Message
+		std::list<Message> _messages;
 
 		// the last sendMany() stopped with messages left because the kernel was out of memory (ENOBUFS, ENOMEM)
 		bool _outOfMemory = false;
@@ -199,16 +201,13 @@ namespace DarlingServer {
 		using SendFailures = std::vector<std::pair<std::function<void(int)>, int>>;
 		bool _sendManyLocked(int socket, SendFailures& failures);
 		static void _runSendFailures(SendFailures& failures);
-		// x86Sim (willi/darlingserver#15): receiveMany()'s buffers, made on its first call; a slot is replaced only once
-		// its message is taken
-		std::vector<Message> _receiveSlots;
 		size_t _receiveWidth;
 		void _notifyIfNotEmpty();
 
 	public:
 		/**
 		 * `receiveWidth` is how many messages receiveMany() takes in one recvmmsg() (1 to 16): as many as the socket's
-		 * peers may have sent at once. Each is a Message kept for the queue's life once it has received.
+		 * peers may have sent at once.
 		 */
 		explicit MessageQueue(size_t receiveWidth = 16): _receiveWidth(receiveWidth) {};
 

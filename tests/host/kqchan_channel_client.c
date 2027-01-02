@@ -80,7 +80,24 @@ extern void _dserver_rpc_kqchan_post_4libkqueue(uint32_t, const volatile void*, 
 extern int _wait_readable_4libkqueue(int, const struct timespec*);
 extern char eventfdOrder;
 extern void __tsan_acquire(void*);
+// runs once, right before the client takes what the server has sent
+extern void (*volatile beforeTake)(void);
+static void runBeforeTake(void) {
+	void (*hook)(void) = beforeTake;
+	if (hook) {
+		beforeTake = NULL;
+		hook();
+	}
+}
+static ssize_t takeMessage(int fd, void* to, size_t size, int flags) {
+	runBeforeTake();
+	return recv(fd, to, size, flags);
+}
+static struct kqueue* wakeOf; // (its wake-up descriptor is read, too)
 static ssize_t takeCount(int fd, void* to, size_t size) {
+	if (!wakeOf || fd != cl_wakeDescriptor(wakeOf)) {
+		runBeforeTake();
+	}
 	ssize_t r = read(fd, to, size);
 #ifdef __SANITIZE_THREAD__
 	if (r > 0) {
@@ -90,8 +107,30 @@ static ssize_t takeCount(int fd, void* to, size_t size) {
 	return r;
 }
 #define read takeCount
+#define recv takeMessage
 #include "machport.c"
 #undef read
+#undef recv
+
+int cl_wakeDescriptor(const struct kqueue* kq) { return kq->kq_mp_wakefd; }
+void cl_lock(struct kqueue* kq) { pthread_mutex_lock(&kq->lock); }
+void cl_unlock(struct kqueue* kq) { pthread_mutex_unlock(&kq->lock); }
+
+int cl_sleeping(struct kqueue* kq) {
+	struct linux_machport_waiter* waiter;
+	int n = 0;
+	pthread_mutex_lock(&kq->lock);
+	LIST_FOREACH(waiter, &kq->kq_mp_waiters, entries) {
+		n++;
+	}
+	pthread_mutex_unlock(&kq->lock);
+	return n;
+}
+
+int cl_wouldWake(const struct kqueue* kq) {
+	struct epoll_event event;
+	return epoll_wait(kq->kq_id, &event, 1, 0) == 1;
+}
 
 struct kqueue* cl_kqueue(void) {
 	struct kqueue* kq = calloc(1, sizeof(*kq));
@@ -102,6 +141,7 @@ struct kqueue* cl_kqueue(void) {
 	pthread_mutex_init(&kq->lock, NULL);
 	kq->filt.kf_kqueue = kq;
 	kq->filt.kf_epfd = kq->kq_id;
+	wakeOf = kq;
 	return kq;
 }
 

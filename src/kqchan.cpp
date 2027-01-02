@@ -435,6 +435,13 @@ void DarlingServer::Kqchan::MachPort::post(uint64_t sharedState, const void* req
 	}
 };
 
+void DarlingServer::Kqchan::MachPort::imageGone() {
+	std::unique_lock lock(_notificationMutex);
+	_imageGone = true;
+	_detached = true;
+	_canSendNotification = false;
+};
+
 void DarlingServer::Kqchan::MachPort::_signal(uint64_t count) {
 	if (eventfd_write(_wake.fd(), count) < 0) {
 		// (a count that the client never takes would have to reach 2^64)
@@ -452,9 +459,13 @@ void DarlingServer::Kqchan::MachPort::_pushNotification() {
 
 void DarlingServer::Kqchan::MachPort::_answerRead(const dserver_kqchan_reply_mach_port_read_t& reply) {
 	if (_number) {
+		if (reply.header.code == 0xdead) {
+			_signal(DSERVER_KQCHAN_COUNT_EMPTY);
+			return;
+		}
 		// the count comes after the event: who sees the one sees the other
 		auto process = _process.lock();
-		bool written = process && process->writeMemory(_sharedState + offsetof(dserver_kqchan_mach_port_block_t, event), &reply, sizeof(reply));
+		bool written = process && !_imageGone && process->writeMemory(_sharedState + offsetof(dserver_kqchan_mach_port_block_t, event), &reply, sizeof(reply));
 		_signal(written ? DSERVER_KQCHAN_COUNT_ANSWER : DSERVER_KQCHAN_COUNT_FAILED);
 		return;
 	}
@@ -539,12 +550,16 @@ void DarlingServer::Kqchan::MachPort::_modify(uint64_t receiveBuffer, uint64_t r
 
 	auto thread = *maybeThread;
 
-	{
+	if (!_number) {
 		// A notification our peer received while it waited for this reply, it skipped (it can't tell it from one sent
 		// before the request). So, as for a read, let a new one be sent, but only after the reply: with the reply,
-		// we check for events again (`_checkForEventsAsyncFactory`), so the skipped notification is sent anew.
+		// we check for events again (`_checkForEventsAsyncFactory`), so the skipped notification is sent anew. While an event is
+		// received for the peer, `_finishMemoryOperation()` decides that: a second one would go to the same buffer.
+		// (A peer without a socket skips nothing.)
 		std::unique_lock lock(_notificationMutex);
-		_canSendNotification = true;
+		if (_memoryOperations == 0) {
+			_canSendNotification = true;
+		}
 		_deferNotification = true;
 	}
 
@@ -558,8 +573,6 @@ void DarlingServer::Kqchan::MachPort::_modify(uint64_t receiveBuffer, uint64_t r
 
 		if (self->_number) {
 			self->_signal(DSERVER_KQCHAN_COUNT_ANSWER);
-			self->_checkForEventsAsync();
-			self->_sendDeferredNotification();
 			return;
 		}
 
@@ -875,9 +888,11 @@ void DarlingServer::Kqchan::MachPort::_processInline() {
 			dserver_kqchan_reply_mach_port_read_t inlineEvent = {};
 			inlineEvent.header.code = event->flags & DSERVER_KQCHAN_MACH_PORT_MORE;
 			memcpy(&inlineEvent.kev, &event->kev, sizeof(inlineEvent.kev));
-			if (proc->writeMemory(sharedState + offsetof(dserver_kqchan_mach_port_block_t, event), &inlineEvent, sizeof(inlineEvent))) {
+			if (_imageGone) {
+				// the message went with the program it was for
+			} else if (proc->writeMemory(sharedState + offsetof(dserver_kqchan_mach_port_block_t, event), &inlineEvent, sizeof(inlineEvent))) {
 				count |= DSERVER_KQCHAN_COUNT_PROCESSED;
-			} else if (!proc->isDead()) {
+			} else if (!proc->isDead() && !proc->execPending() && !_imageGone) {
 				// the port no longer has the message
 				kqchanMachPortLog.error() << *this << ": Cannot write a processed event; ending the process" << kqchanMachPortLog.endLog;
 				kill(proc->id(), SIGKILL);

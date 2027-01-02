@@ -55,6 +55,7 @@ static void hangs(int) {
 static bool askForSockets = false;   // the client's request for an eventfd is ignored, as by an old server
 static std::atomic<bool> inlineMode{false}; // microthreads run at once, on the thread that schedules them
 static std::atomic<int> processesEnded{0};
+static bool serverRefuses = false, descriptorLost = false; // what becomes of an open
 using Clock = std::chrono::steady_clock;
 
 static void shake() {
@@ -106,7 +107,7 @@ static Jobs& microthreads() { static auto* jobs = new Jobs(3); return *jobs; }
 
 // a port: a queue of numbers, and the knote that watches it
 struct Port {
-	std::mutex mutex;
+	std::recursive_mutex mutex; // in inlineMode the server works within sendTo()
 	std::deque<uint32_t> queue;
 	dtape_kqchan_mach_port* knote = nullptr;
 };
@@ -115,6 +116,9 @@ struct dtape_kqchan_mach_port {
 	void (*callback)(void*);
 	void* context;
 };
+// run once: after a receive has taken its message and before it writes it; within a modify
+static std::function<void()> onFill, onModify;
+extern "C" { void (*volatile beforeTake)(void); }
 static std::mutex portsMutex;
 static std::map<uint32_t, std::unique_ptr<Port>> ports;
 static Port& portOf(uint32_t name) {
@@ -132,6 +136,12 @@ static void sendTo(uint32_t name, uint32_t value) {
 	if (port.knote && port.knote->callback) {
 		port.knote->callback(port.knote->context);
 	}
+}
+// the port says that it has something, but another receiver is faster
+static void falseAlarm(uint32_t name) {
+	Port& port = portOf(name);
+	std::scoped_lock lock(port.mutex);
+	port.knote->callback(port.knote->context);
 }
 static dtape_kqchan_mach_port_t* dtape_kqchan_mach_port_create(void*, uint32_t name, uint64_t, uint64_t, uint64_t, void (*callback)(void*), void* context) {
 	auto* knote = new dtape_kqchan_mach_port{&portOf(name), callback, context};
@@ -152,7 +162,11 @@ static void dtape_kqchan_mach_port_destroy(dtape_kqchan_mach_port_t* knote) {
 	}
 	delete knote;
 }
-static void dtape_kqchan_mach_port_modify(dtape_kqchan_mach_port_t*, uint64_t, uint64_t, uint64_t) {}
+static void dtape_kqchan_mach_port_modify(dtape_kqchan_mach_port_t*, uint64_t, uint64_t, uint64_t) {
+	if (onModify) {
+		std::exchange(onModify, nullptr)();
+	}
+}
 static bool dtape_kqchan_mach_port_has_events(dtape_kqchan_mach_port_t* knote) {
 	std::scoped_lock lock(knote->port->mutex);
 	return !knote->port->queue.empty();
@@ -166,6 +180,8 @@ public:
 	std::unordered_map<uintptr_t, std::shared_ptr<Kqchan>> _kqchannels;
 	void* _dtapeTask = nullptr;
 	std::atomic<bool> exec{false};
+	std::atomic<bool> memoryGone{false};
+	std::atomic<int> eventsWritten{0};
 	std::atomic<int> accesses{0};
 	std::function<void()> onAnswer; // runs once, when an event is written into a knote
 
@@ -183,6 +199,12 @@ public:
 	bool writeMemory(uintptr_t address, const void* from, size_t size) {
 		accesses++;
 		shake();
+		if (size == sizeof(dserver_kqchan_reply_mach_port_read_t)) {
+			eventsWritten++;
+		}
+		if (memoryGone) {
+			return false;
+		}
 		if (size == sizeof(dserver_kqchan_reply_mach_port_read_t) && onAnswer) {
 			std::exchange(onAnswer, nullptr)();
 		}
@@ -200,6 +222,7 @@ public:
 	void registerKqchan(std::shared_ptr<Kqchan>);
 	void unregisterKqchan(std::shared_ptr<Kqchan>);
 	void postToKqchan(const std::vector<uint8_t>& message);
+	std::vector<std::shared_ptr<Kqchan>> takeOldImageKqchannelsLocked();
 	size_t channels() { std::shared_lock lock(_rwlock); return _kqchannels.size(); }
 };
 
@@ -226,6 +249,9 @@ public:
 			}
 			value = knote->port->queue.front();
 			knote->port->queue.pop_front();
+		}
+		if (onFill) {
+			std::exchange(onFill, nullptr)();
 		}
 		Process::current()->writeMemory(buffer, &value, sizeof(value));
 		reply->kev.ext[0] = buffer;
@@ -305,8 +331,15 @@ extern "C" int _dserver_rpc_kqchan_mach_port_open_4libkqueue(uint32_t port, void
 	// as Call::KqchanMachPortOpen::processCall(); an old server had no second half of the flags
 	auto process = Process::current();
 	auto channel = std::make_shared<Kqchan::MachPort>(process, port, (uintptr_t)buffer, size, static_cast<uint32_t>(flags), askForSockets ? 0 : static_cast<uint32_t>(flags >> 32));
+	if (serverRefuses) {
+		return -3; // ESRCH
+	}
 	*descriptor = channel->setup();
 	process->registerKqchan(channel);
+	if (descriptorLost) {
+		close(*descriptor);
+		return -94; // EBADMSG
+	}
 	return 0;
 }
 #ifndef OLD_KERNEL_LIBRARY
@@ -451,6 +484,11 @@ static void merged() {
 		CHECK(cl_wait(kq, 0, &event, 1) == 1 && event.value == value, "each message that is there comes without waiting");
 	}
 	CHECK(cl_wait(kq, 0, &event, 1) == 0, "no more events than messages");
+	// another receiver was faster: the read finds nothing, and nothing is written
+	sendTo(nextPort, 9);
+	portOf(nextPort).queue.clear();
+	int written = Process::current()->eventsWritten;
+	CHECK(cl_wait(kq, 0, &event, 1) == 0 && Process::current()->eventsWritten == written, "a read that finds nothing is no event");
 	// another waiter finds the event gone
 	sendTo(nextPort, 4);
 	cl_disable(knote);
@@ -545,6 +583,224 @@ static void mergedWhileOthersWait() {
 	CHECK(settled(0), "the server drops the channel");
 }
 
+// A thread that sleeps in the wait of its own.
+struct Sleeper {
+	struct kqueue* kq;
+	struct cl_event event = {};
+	int got = 0;
+	std::thread thread;
+	explicit Sleeper(struct kqueue* kq): kq(kq), thread([this] { got = cl_wait(this->kq, 2000, &event, 1); }) {
+		while (!cl_sleeping(kq)) {
+			std::this_thread::yield();
+		}
+		std::this_thread::sleep_for(std::chrono::milliseconds(3)); // (from the list of waiters into epoll_wait())
+	}
+	bool gets(uint32_t value) {
+		thread.join();
+		return got == 1 && event.value == value;
+	}
+};
+static uint32_t hookPort;
+
+// What a thread takes together with the event it returns with is in no descriptor any more: other threads that sleep in the
+// wait, or come to it, have to be woken for it. Here nobody else sleeps; whether somebody would be woken is asked instead.
+static void othersHear() {
+	struct cl_event event;
+	// (by socket a notification that comes with a modify's answer stays behind it, or is taken before it as any other)
+	for (int way = 0; way < (*kind == 's' ? 2 : 3); way++) {
+		struct kqueue* kq = cl_kqueue();
+		uint32_t port = hookPort = nextPort++;
+		struct knote* knote = cl_add(kq, port, 0);
+		CHECK(settled(1), "the channel is there");
+		if (way == 0) { // the second message comes while the first one is being taken: a notification with an event
+			Sleeper sleeper(kq);
+			inlineMode = true;
+			beforeTake = [] { sendTo(hookPort, 2); };
+			sendTo(port, 1);
+			CHECK(sleeper.gets(1), "the first message comes");
+			CHECK(cl_wouldWake(kq), "a notification taken with an event wakes another thread");
+		} else if (way == 1) { // both come before the thread is back: the server's `wanted`
+			Sleeper sleeper(kq);
+			inlineMode = true;
+			cl_lock(kq);
+			sendTo(port, 1);
+			sendTo(port, 2);
+			cl_unlock(kq);
+			CHECK(sleeper.gets(1), "the first message comes");
+			CHECK(cl_wouldWake(kq), "an event the server wants to be read wakes another thread");
+		} else { // a notification with a modify's answer
+			inlineMode = true;
+			beforeTake = [] { sendTo(hookPort, 2); };
+			CHECK(cl_modify(knote) == 0, "a modify works");
+			CHECK(cl_wouldWake(kq), "a notification taken by a modify wakes another thread");
+			// the same once it is enabled again: the wake-up of before is used up by then
+			cl_disable(knote);
+			CHECK(cl_wait(kq, 0, &event, 1) == 0 && !cl_wouldWake(kq), "a disabled knote reports nothing and wakes nobody");
+			cl_enable(knote);
+			CHECK(cl_wouldWake(kq), "an enabled knote with an event taken before wakes another thread");
+		}
+		CHECK(cl_wait(kq, 0, &event, 1) == 1 && event.value == 2, "the message comes");
+		inlineMode = false;
+		cl_delete(knote, 0);
+		CHECK(settled(0), "the server drops the channel");
+	}
+}
+
+// Steps that are taken together are each counted: the client would wait for the missing one for ever.
+static void stepsTogether() {
+	struct kqueue* kq = cl_kqueue();
+	uint32_t port = nextPort++;
+	struct knote* knote = cl_add(kq, port, 0);
+	CHECK(settled(1), "the channel is there");
+	Sleeper sleeper(kq);
+	inlineMode = true;
+	cl_lock(kq);
+	falseAlarm(port);
+	sendTo(port, 1);
+	cl_unlock(kq);
+	CHECK(sleeper.gets(1), "the message after a false alarm comes");
+	inlineMode = false;
+	cl_delete(knote, 0);
+	CHECK(settled(0), "the server drops the channel");
+}
+
+// While the server receives an event for a knote, a modify must not let it receive another one into the same buffer, and a
+// deletion must not end: the knote's memory is freed after it.
+static void duringReceive() {
+	for (int way = 0; way < 2; way++) {
+		struct kqueue* kq = cl_kqueue();
+		uint32_t port = nextPort++;
+		struct knote* knote = cl_add(kq, port, 0);
+		CHECK(settled(1), "the channel is there");
+		std::atomic<bool> receiving{false}, goOn{false}, deleted{false};
+		onFill = [&] {
+			receiving = true;
+			while (!goOn) {
+				std::this_thread::sleep_for(std::chrono::milliseconds(1));
+			}
+		};
+		Sleeper sleeper(kq);
+		sendTo(port, 1);
+		while (!receiving) {
+			std::this_thread::yield();
+		}
+		if (way == 0) {
+			onModify = [&] { sendTo(port, 2); };
+			std::thread modifier([&] { cl_modify(knote); });
+			std::this_thread::sleep_for(std::chrono::milliseconds(40));
+			CHECK(portOf(port).queue.size() == 1, "no second message is received over the first");
+			goOn = true;
+			modifier.join();
+			struct cl_event event;
+			CHECK(sleeper.gets(1), "the message that was being received comes first");
+			CHECK(cl_wait(kq, 2000, &event, 1) == 1 && event.value == 2, "then the one that came meanwhile");
+			cl_delete(knote, 0);
+		} else {
+			std::thread deleter([&] { cl_delete(knote, 0); deleted = true; });
+			std::this_thread::sleep_for(std::chrono::milliseconds(40));
+			CHECK(!deleted, "a deletion waits for the receive");
+			goOn = true;
+			deleter.join();
+			sleeper.thread.join();
+		}
+		CHECK(settled(0), "the server drops the channel");
+	}
+}
+
+// The program is replaced while the server receives for it and while a detach waits for that: the server neither writes into the new
+// program nor ends it, and the detach leaves alone the new program's channel of the same number.
+static void replaced() {
+	struct kqueue* kq = cl_kqueue();
+	uint32_t port = nextPort++;
+	struct knote* knote = cl_add(kq, port, 0);
+	CHECK(settled(1), "the channel is there");
+	auto process = Process::current();
+	const uint32_t number = (uint32_t)process->_kqchannels.begin()->first;
+	const int ended = processesEnded, written = process->eventsWritten;
+	std::atomic<bool> receiving{false}, goOn{false};
+	onFill = [&] {
+		receiving = true;
+		while (!goOn) {
+			std::this_thread::sleep_for(std::chrono::milliseconds(1));
+		}
+		process->memoryGone = true;
+	};
+	Sleeper sleeper(kq);
+	sendTo(port, 1);
+	while (!receiving) {
+		std::this_thread::yield();
+	}
+	std::thread deleter([&] { cl_delete(knote, 0); });
+	std::this_thread::sleep_for(std::chrono::milliseconds(20));
+	{
+		std::unique_lock lock(process->_rwlock);
+		auto old = process->takeOldImageKqchannelsLocked();
+		lock.unlock();
+		CHECK(old.size() == 1, "the old program's channel goes");
+	}
+	int descriptor = -1;
+	_dserver_rpc_kqchan_mach_port_open_4libkqueue(nextPort++, nullptr, 0, (uint64_t)number << 32, &descriptor);
+	goOn = true;
+	deleter.join();
+	sleeper.thread.join();
+	CHECK(settled(1), "the new program's channel stays");
+	CHECK(processesEnded == ended, "the new program is not ended");
+	CHECK(process->eventsWritten == written, "nothing is written into it");
+	process->memoryGone = false;
+	process->unregisterKqchan(process->_kqchannels.begin()->second);
+	close(descriptor);
+
+	// the same before its first check-in: the exec is announced, and the memory is another program's already
+	knote = cl_add(kq, port = nextPort++, 0);
+	CHECK(settled(1), "the channel is there");
+	onFill = [&] { process->exec = true; process->memoryGone = true; };
+	{
+		Sleeper again(kq);
+		sendTo(port, 1);
+		again.thread.join();
+	}
+	CHECK(settled(1) && processesEnded == ended, "a program that is replaced right now is not ended");
+	process->exec = false;
+	process->memoryGone = false;
+	cl_delete(knote, 0);
+	CHECK(settled(0), "the server drops the channel");
+}
+
+// An open that fails in the client leaves nothing in the server, and one that the server refused ends nobody.
+static void failedOpens() {
+	struct kqueue* kq = cl_kqueue();
+	const int ended = processesEnded;
+	descriptorLost = true;
+	CHECK(!cl_add(kq, nextPort++, 0), "an open without its descriptor fails");
+	descriptorLost = false;
+	CHECK(settled(0), "the server drops the channel whose descriptor was lost");
+	serverRefuses = true;
+	CHECK(!cl_add(kq, nextPort++, 0), "a refused open fails");
+	serverRefuses = false;
+	CHECK(settled(0) && processesEnded == ended, "nobody is ended for a refused open");
+}
+
+// A program that closes the channel's descriptor itself would wait for an answer for ever: it is ended, as with a socket.
+static void closedDescriptor() {
+	struct kqueue* kq = cl_kqueue();
+	struct knote* knote = cl_add(kq, nextPort++, 0);
+	CHECK(settled(1), "the channel is there");
+	pid_t child = fork();
+	if (child == 0) {
+		signal(SIGABRT, SIG_DFL);
+		signal(SIGALRM, SIG_DFL);
+		alarm(3);
+		close(cl_descriptor(knote));
+		cl_modify(knote);
+		_exit(0);
+	}
+	int status = 0;
+	waitpid(child, &status, 0);
+	CHECK(WIFSIGNALED(status) && WTERMSIG(status) == SIGABRT, "a program without its descriptor is ended");
+	cl_delete(knote, 0);
+	CHECK(settled(0), "the server drops the channel");
+}
+
 // The entry in the epoll has a pointer to the knote: none may be left, whatever state the knote is deleted in.
 static void deleted() {
 	for (int state = 0; state < 4; state++) {
@@ -628,6 +884,7 @@ static void execFails() {
 static void badRequests() {
 	struct { dserver_rpc_call_kqchan_post_t head; dserver_kqchan_callhdr_t request; } post = {};
 	post.head.channel = 12345;
+	post.head.shared_state = 8; // somebody waits for the answer
 	post.request.number = dserver_kqchan_msgnum_mach_port_read;
 	auto bytes = [&] { auto* p = (const uint8_t*)&post; return std::vector<uint8_t>(p, p + sizeof(post)); };
 	Process::current()->postToKqchan(bytes());
@@ -679,7 +936,13 @@ int main(int argc, char** argv) {
 			RUN(merged(), 10);
 			RUN(badRequests(), 10);
 			RUN(mergedWhileOthersWait(), 30);
+			RUN(replaced(), 10);
+			RUN(failedOpens(), 10);
+			RUN(closedDescriptor(), 10);
 		}
+		RUN(othersHear(), 15);
+		RUN(stepsTogether(), 10);
+		RUN(duringReceive(), 10);
 		RUN(notifiedWithAnswer(), 20);
 		RUN(deleted(), 20);
 		RUN(forked(), 10);

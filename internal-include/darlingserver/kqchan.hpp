@@ -1,6 +1,7 @@
 #ifndef _DARLINGSERVER_KQCHAN_HPP_
 #define _DARLINGSERVER_KQCHAN_HPP_
 
+#include <atomic>
 #include <memory>
 #include <optional>
 #include <list>
@@ -124,6 +125,7 @@ namespace DarlingServer {
 		// a channel without a socket: the client's number for it, and our descriptor of the eventfd
 		uint32_t _number = 0;
 		FD _wake;
+		std::atomic<bool> _imageGone{false};
 		uint64_t _defaultBuffer = 0;
 		uint64_t _defaultBufferSize = 0;
 		uint32_t _sequence = 0;
@@ -173,6 +175,9 @@ namespace DarlingServer {
 
 		/** A request of the client, on a channel without a socket. */
 		void post(uint64_t sharedState, const void* request, size_t size);
+
+		/** The program was replaced: its memory, and its channel's numbers, are another program's now. */
+		void imageGone();
 	};
 
 	class Kqchan::Process: public Kqchan, public std::enable_shared_from_this<Process> {

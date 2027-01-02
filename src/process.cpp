@@ -544,15 +544,7 @@ void DarlingServer::Process::notifyCheckin(Architecture architecture, bool isFor
 			oldSpawnPorts = mainThread->_takeSpawnPortsLocked();
 		}
 
-		// The old image's channels. Those with a socket hang up by themselves; the others have numbers for names.
-		for (auto it = _kqchannels.begin(); it != _kqchannels.end();) {
-			if (it->first <= UINT32_MAX) {
-				oldChannels.push_back(std::move(it->second));
-				it = _kqchannels.erase(it);
-			} else {
-				++it;
-			}
-		}
+		oldChannels = takeOldImageKqchannelsLocked();
 
 		// update the process architecture
 		_architecture = architecture;
@@ -776,7 +768,25 @@ void DarlingServer::Process::registerKqchan(std::shared_ptr<Kqchan> kqchan) {
 void DarlingServer::Process::unregisterKqchan(std::shared_ptr<Kqchan> kqchan) {
 	std::unique_lock lock(_rwlock);
 
-	_kqchannels.erase(kqchan->_idForProcess());
+	// (the next image numbers its channels from the start again)
+	auto it = _kqchannels.find(kqchan->_idForProcess());
+	if (it != _kqchannels.end() && it->second == kqchan) {
+		_kqchannels.erase(it);
+	}
+};
+
+std::vector<std::shared_ptr<DarlingServer::Kqchan>> DarlingServer::Process::takeOldImageKqchannelsLocked() {
+	std::vector<std::shared_ptr<Kqchan>> taken;
+	for (auto it = _kqchannels.begin(); it != _kqchannels.end();) {
+		if (it->first > UINT32_MAX) {
+			++it; // it has a socket, which hangs up by itself
+			continue;
+		}
+		std::static_pointer_cast<Kqchan::MachPort>(it->second)->imageGone();
+		taken.push_back(std::move(it->second));
+		it = _kqchannels.erase(it);
+	}
+	return taken;
 };
 
 void DarlingServer::Process::postToKqchan(const std::vector<uint8_t>& message) {
@@ -796,7 +806,7 @@ void DarlingServer::Process::postToKqchan(const std::vector<uint8_t>& message) {
 	}
 	if (channel) {
 		channel->post(post->shared_state, request, message.size() - sizeof(*post));
-	} else if (request->number != dserver_kqchan_msgnum_mach_port_arm && !isDead()) {
+	} else if (request->number != dserver_kqchan_msgnum_mach_port_arm && post->shared_state != 0 && !isDead()) {
 		// its thread waits for an answer that nobody can give; a socket would have hung up, which ends the program, too
 		processLog.error() << *this << ": Request " << request->number << " on channel " << post->channel << ", which does not exist; ending the process" << processLog.endLog;
 		kill(id(), SIGKILL);

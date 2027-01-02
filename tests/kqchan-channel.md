@@ -27,8 +27,9 @@ has a field for each kind, so additions that merge lose nothing:
 | 0-7 | answer to the request | read: kevent and code | 1 (requests are made under the kqueue's lock, one at a time) |
 | 8-15 | answer: the request failed | - | 1 |
 | 16-23 | a processed inline event | kevent, MORE | 1 (one per `armed` value; the client arms anew only after it took all up to `sequence`) |
-| 24-31 | notification: "the port has something, read" | - | usually 1; 2 after a modify, which lets the server notify again before the first was taken. So every field is read as a number, never as a bit (the first version lost a message here; the test found it) |
-| 32-62 | inline processings finished (processed, none, or not done) | - | one per step of `sequence` |
+| 24-31 | notification: "the port has something, read" | - | 1 (`_canSendNotification`; a modify does not open it again, as the client skips nothing) |
+| 32-39 | answer: the read found nothing | - | 1 |
+| 40-63 | inline processings finished (processed, none, or not done) | - | one per step of `sequence` |
 
 One `event` slot is enough: a read is sent only after `mp_quiesce` (armed = 0 and all up to `sequence` taken), and with
 armed = 0 the server processes nothing inline.
@@ -39,9 +40,10 @@ armed = 0 the server processes nothing inline.
   file, so who sees the count sees the payload.
 - The epoll entry is level-triggered: the descriptor stays readable until someone takes the count. An addition after the take
   makes it readable again. An addition before it is part of what was taken, in its own field.
-- What a thread takes while it waits for something else goes into the knote's flags (MP_PENDING_READ, pending events), as in v1.
-  New in v2: a notification can be taken together with the answer to a read (in v1 it stayed in the socket). So after a read
-  the client raises the kqueue's wake descriptor if the knote has work and is enabled.
+- What a thread takes together with the event it returns with, or while it waits for an answer, goes into the knote's flags
+  (MP_PENDING_READ, pending events) and is in no descriptor any more. Threads that sleep in epoll_wait() would not hear of it. So
+  after every copyout (`linux_machport_after_copyout`), and after a modify and an enable, the kqueue's wake descriptor is raised
+  if an enabled knote has work. (The channel with a socket needs this, too: the server's `wanted` is in no socket.)
 - A take that finds nothing (another thread was faster) is a dropped event, as in v1.
 - The client counts finished processings (`consumed`) against `sequence`; the server adds one for every step of its own counter,
   also when it could not write `sequence`, so the two cannot drift apart.
@@ -55,17 +57,31 @@ armed = 0 the server processes nothing inline.
   EPOLL_CTL_DEL, also for a disabled knote (ENOENT is fine), then "detach", waits for its answer, and closes. An epoll_wait that
   returned the knote before is handled as today (KNFL_KNOTE_DELETED, knotes are freed only when nobody is in the kqueue).
 - **Detach.** Always sent in v2 (v1 only when armed: there the hang-up told the server). The server answers when no operation of its
-  own touches the client's memory any more, then drops the channel. After the answer it writes nothing.
+  own touches the client's memory any more, also when an inline event is being received, then drops the channel: that one, not
+  whichever has its number by then. After the answer it writes nothing.
+- **An open that fails in the client.** At the descriptor limit the answer comes without its descriptor, and the server has a channel
+  that nobody knows. The client sends a detach without an address of a shared block, which has no answer and does nothing for a number that does not
+  exist. It does so only once this server has given it an eventfd: an older one would answer the unknown call.
 - **Fork.** The child has the descriptor too, closes it, sends nothing and never reads it: the parent's count is untouched. The
   child is another process to the server, so a stray post with the parent's id finds no channel.
-- **Exec.** CLOEXEC closes the client's descriptor, but the server gets no hang-up. (a) From the announcement of an exec until it is known to
-  have failed the server processes nothing inline and writes nothing into the process: it only adds "notification", which is right if the
-  exec fails. (b) The new image's first check-in drops all channels of the old one. (c) After the exec of a Linux program (a)
-  stays on until the process ends.
+- **Exec.** CLOEXEC closes the client's descriptor, but the server gets no hang-up, and the next image numbers its channels from 1 again.
+  (a) From the announcement of an exec until it is known to have failed the server starts nothing inline and adds only
+  "notification", which is right if the exec fails. (b) The new image's first check-in takes the old channels out and marks them
+  (`imageGone()`): a receive that was suspended meanwhile then neither writes its event nor ends the process, and neither
+  does one whose write fails while an exec is announced. (The receive's own copy of the message can still go to an old address, as it can with a
+  socket.) (c) After the exec of a Linux program (a) stays on until the process ends.
 - **The process dies in the middle.** As today: `notifyDead()` drops its channels; a write into it fails and is ignored.
 - **A thread dies or is interrupted in the middle of a request.** As today: the wait goes on after a signal (EINTR); signals and
   server-to-client calls reach a thread in this wait as they reach one in recv().
-- **The server dies.** The container dies with it, as today (it is the parent of the PID namespace's init).
+- **The server dies.** In the modes with a PID namespace everything dies with it. In non-root mode only launchd does (PR_SET_PDEATHSIG): other
+  programs sleep on, also those that a socket's hang-up would have ended through a failed kevent. Programs that waited in mach_msg() or any
+  other call to the server did so before, too. Nothing simple ends them: they are not the server's children, and no descriptor they all watch
+  closes with it.
+- **The program closes the channel's descriptor, or puts another file on its number.** Every error of the read but EAGAIN and EINTR ends the
+  program; with a socket the failed call did.
+- **The program clears O_NONBLOCK.** It is a flag of the open file, so it holds for the server's descriptor, too. An addition then blocks once the
+  count would pass 2^64 - 2: a program that fills the count itself can stop the server, and with it its own container. Accepted: what runs in a container can
+  end it in simpler ways.
 - **A request that names no channel, or is malformed.** Would leave the client waiting. v1 closed the channel and the client aborted. v2:
   answer "failed" if the channel is known, else end the process and say so in the log, as for a call that throws.
 - **The payload cannot be written** though the process lives: the message is gone; the process is ended, as above.

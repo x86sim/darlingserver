@@ -149,7 +149,7 @@ case $test in
 			echo 'static_assert(true)'
 			echo ';'
 			sh "$here/host/extract-static.sh" "$root/src/process.cpp" DarlingServer::Process::registerKqchan DarlingServer::Process::unregisterKqchan \
-				DarlingServer::Process::postToKqchan
+				DarlingServer::Process::postToKqchan DarlingServer::Process::takeOldImageKqchannelsLocked
 		} > "$work/kqchan.inc"
 		[ -z "${BREAK:-}" ] || sh "$here/host/kqchan-break.sh" "$BREAK" "$work/kqchan.inc" "$work/client/machport.c"
 		mkdir -p "$work/gen/darlingserver"

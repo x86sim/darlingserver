@@ -8,6 +8,7 @@
 #include <darlingserver/monitor.hpp>
 #include <darlingserver/message.hpp>
 #include <darlingserver/duct-tape.h>
+#include <darlingserver/rpc-supplement.h>
 #include <darlingserver/logging.hpp>
 
 #define NOTE_EXIT        0x80000000U
@@ -59,7 +60,7 @@ namespace DarlingServer {
 
 		virtual std::shared_ptr<Kqchan> sharedFromRoot();
 
-		void _pushNotification();
+		virtual void _pushNotification();
 		void _sendNotification();
 		void _sendDeferredNotification();
 
@@ -88,7 +89,9 @@ namespace DarlingServer {
 
 	/**
 	 * A Mach port knote of a process's kqueue, served over a socket pair with libkqueue's machport filter
-	 * (src/external/libkqueue/src/linux/machport.c), which must match it.
+	 * (src/external/libkqueue/src/linux/machport.c), which must match it; or without a socket, for a client that asked for it
+	 * (see dserver_kqchan_mach_port_block_t): the same requests come through post(), and _signal() says the same as the
+	 * messages do.
 	 *
 	 * - notification: sent (at most one outstanding) when the port has a message; the peer's epoll sees the socket
 	 *   readable. A read or a modify lets the next one be sent.
@@ -118,6 +121,9 @@ namespace DarlingServer {
 		bool _detachReplyPending = false;
 		uint32_t _memoryOperations = 0; // microthreads that may access the client's memory for this channel
 		uint64_t _sharedState = 0;
+		// a channel without a socket: the client's number for it, and our descriptor of the eventfd
+		uint32_t _number = 0;
+		FD _wake;
 		uint64_t _defaultBuffer = 0;
 		uint64_t _defaultBufferSize = 0;
 		uint32_t _sequence = 0;
@@ -130,6 +136,12 @@ namespace DarlingServer {
 		void _notify();
 		void _processInline();
 		void _finishMemoryOperation(bool reopen, bool awaitRead);
+
+		void _request(const dserver_kqchan_callhdr_t* request, size_t size);
+		void _signal(uint64_t count);
+		void _answerRead(const dserver_kqchan_reply_mach_port_read_t& reply);
+		void _answerDetach();
+		virtual void _pushNotification();
 
 		virtual void _processMessages();
 
@@ -147,7 +159,8 @@ namespace DarlingServer {
 		virtual std::shared_ptr<Kqchan> sharedFromRoot();
 
 	public:
-		MachPort(std::shared_ptr<DarlingServer::Process> process, uint32_t port, uint64_t receiveBuffer, uint64_t receiveBufferSize, uint64_t savedFilterFlags);
+		/** `number`: for a channel without a socket, the client's number for it; 0 for one with a socket. */
+		MachPort(std::shared_ptr<DarlingServer::Process> process, uint32_t port, uint64_t receiveBuffer, uint64_t receiveBufferSize, uint64_t savedFilterFlags, uint32_t number);
 		~MachPort();
 
 		MachPort(const MachPort&) = delete;
@@ -157,6 +170,9 @@ namespace DarlingServer {
 		MachPort& operator=(MachPort&&) = delete;
 
 		virtual int setup();
+
+		/** A request of the client, on a channel without a socket. */
+		void post(uint64_t sharedState, const void* request, size_t size);
 	};
 
 	class Kqchan::Process: public Kqchan, public std::enable_shared_from_this<Process> {

@@ -28,7 +28,7 @@
 
 #define DSERVER_CALL_UNMANAGED_FLAG 0x80000000U
 #define DSERVER_CALL_SELF_VOUCHER_FLAG 0x40000000U
-enum : uint32_t { dserver_callnum_checkin = 1, dserver_callnum_dummy = 2, dserver_callnum_sigprocess = 4, dserver_callnum_host_self_trap = 5, dserver_callnum_s2c = 0xdead, dserver_callnum_push_reply = 0xbadca11, dserver_callnum_dbg = 0x80000003U };
+enum : uint32_t { dserver_callnum_checkin = 1, dserver_callnum_dummy = 2, dserver_callnum_sigprocess = 4, dserver_callnum_host_self_trap = 5, dserver_callnum_s2c = 0xdead, dserver_callnum_push_reply = 0xbadca11, dserver_callnum_kqchan_post = 0xbadca12, dserver_callnum_dbg = 0x80000003U };
 #define DSERVER_VALID_CALLNUM_CASES case dserver_callnum_checkin: case dserver_callnum_dummy: case dserver_callnum_sigprocess: case dserver_callnum_host_self_trap: case dserver_callnum_dbg:
 #define DSERVER_CONSTRUCT_CASES CALL_CASE(dummy, DummyCall) CALL_CASE(sigprocess, SigprocessCall) CALL_CASE(host_self_trap, HostSelfCall) CALL_CASE(dbg, DbgCall)
 
@@ -119,6 +119,8 @@ namespace DarlingServer {
 
 	struct Process {
 		enum class Architecture { x86_64 };
+		std::vector<char> posted; // the last request for a kqueue channel
+		void postToKqchan(const std::vector<char>& message) { posted = message; }
 		pid_t _id, _nsid;
 		bool _forkChild;
 		pid_t _forkParentNSID;

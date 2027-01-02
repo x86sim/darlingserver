@@ -159,6 +159,7 @@ std::shared_ptr<DarlingServer::Call> DarlingServer::Call::callFromMessage(Messag
 	switch (header->number) {
 		case dserver_callnum_s2c:
 		case dserver_callnum_push_reply:
+		case dserver_callnum_kqchan_post:
 		DSERVER_VALID_CALLNUM_CASES
 			break;
 
@@ -377,6 +378,11 @@ std::shared_ptr<DarlingServer::Call> DarlingServer::Call::callFromMessage(Messag
 		// write a byte to the pipe so the caller can continue
 		write(pipeDesc.fd(), &tmp, sizeof(tmp));
 
+		return nullptr;
+	}
+
+	if (header->number == dserver_callnum_kqchan_post) {
+		process->postToKqchan(requestMessage.data());
 		return nullptr;
 	}
 
@@ -1532,7 +1538,7 @@ void DarlingServer::Call::KqchanMachPortOpen::processCall() {
 
 	if (auto thread = _thread.lock()) {
 		if (auto process = thread->process()) {
-			auto kqchan = std::make_shared<Kqchan::MachPort>(process, _body.port_name, _body.receive_buffer, _body.receive_buffer_size, _body.saved_filter_flags);
+			auto kqchan = std::make_shared<Kqchan::MachPort>(process, _body.port_name, _body.receive_buffer, _body.receive_buffer_size, static_cast<uint32_t>(_body.saved_filter_flags), static_cast<uint32_t>(_body.saved_filter_flags >> 32));
 
 			try {
 				socket = kqchan->setup();

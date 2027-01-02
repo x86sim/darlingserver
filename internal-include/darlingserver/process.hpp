@@ -345,6 +345,10 @@ namespace DarlingServer {
 
 		void registerKqchan(std::shared_ptr<Kqchan> kqchan);
 		void unregisterKqchan(std::shared_ptr<Kqchan> kqchan);
+		/** A request on a channel without a socket: a dserver_rpc_call_kqchan_post_t and what follows it. */
+		void postToKqchan(const std::vector<uint8_t>& message);
+		/** Whether an exec was announced that has neither failed nor shown its new image yet. */
+		bool execPending() const;
 
 		bool registerListeningKqchan(std::shared_ptr<Kqchan::Process> kqchan);
 		void unregisterListeningKqchan(uintptr_t kqchanID);

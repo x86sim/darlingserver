@@ -54,6 +54,8 @@
 #   shared_entry_prune  includes dtape_map_prune_shared_entries() and the checks it calls cut out of
 #              <source-root>/duct-tape/src/memory.c (tests/host/shared-entry-prune-inc.sh), built as C against a stand-in
 #              map, lock and hooks; checks that the mappings are read once, without the entry lock held.
+#   frozen_copies  includes the functions that keep and drop the frozen copies cut out of
+#              <source-root>/duct-tape/src/memory.c; checks that one goes once nobody maps it, and not before.
 #   memory_entry_fill  includes x86sim_fill_memfd() cut out of <source-root>/duct-tape/src/memory.c and
 #              Process::findUsedMemory() cut out of <source-root>/src/process.cpp (tests/host/extract-static.sh); checks
 #              the copy of a region and that pages the process never used are not read.
@@ -222,6 +224,16 @@ case $test in
 		$cc -std=gnu11 -g -O0 -fsanitize=${SANITIZE:-address,undefined} -fno-sanitize-recover=undefined -Wall -Wno-attributes \
 			-I"$root/duct-tape/include" -I"$root/duct-tape/xnu/libkern" -DSHARED_ENTRY_PRUNE_INC="\"$work/shared_entry_prune.inc\"" \
 			-o "$work/t" "$here/host/${test}_test.c"
+		;;
+	frozen_copies)
+		grep -v '^static .*);$' "$root/duct-tape/src/memory.c" > "$work/memory.c" # (without the declarations ahead)
+		{
+			grep -h '^#define X86SIM_FROZEN_\|^static .* x86sim_frozen\[\|^static int x86sim_frozen_slots' "$root/duct-tape/src/memory.c"
+			"$here/host/extract-static.sh" "$work/memory.c" x86sim_memfd x86sim_reopen_readonly x86sim_frozen_now \
+				x86sim_frozen_sweep x86sim_frozen_fd
+		} > "$work/frozen_copies.inc"
+		$cc -std=gnu11 -g -O0 -fsanitize=${SANITIZE:-address,undefined} -fno-sanitize-recover=undefined -Wall \
+			-DFROZEN_COPIES_INC="\"$work/frozen_copies.inc\"" -o "$work/t" "$here/host/${test}_test.c"
 		;;
 	memory_entry_fill)
 		"$here/host/extract-static.sh" "$root/duct-tape/src/memory.c" x86sim_zero_page x86sim_fill_memfd > "$work/memory_entry_fill.inc"

@@ -74,8 +74,10 @@ static dtape_map_shared_descriptor_t* all_descriptors[DTAPE_DESC_BUCKETS];
 static dtape_mutex_t all_descriptors_lock;
 // x86Sim: frozen snapshots for copy=TRUE vm_maps of large memory entries (see mach_vm_map_external)
 static dtape_mutex_t frozen_lock;
-static struct { int fd; uint64_t size, fp, used; } x86sim_frozen[8];
-static uint64_t x86sim_frozen_clock;
+#define X86SIM_FROZEN_MAX 64
+static struct { int fd; uint64_t size, fp, used; } x86sim_frozen[X86SIM_FROZEN_MAX]; // used: when, 0: a free slot
+static int x86sim_frozen_slots; // how many are used, decided at the first copy
+static void x86sim_frozen_sweep(uint64_t now);
 static int x86sim_frozen_fd(const uint8_t* src, uint64_t size);
 static int x86sim_frozen_match(vm_map_t map, uintptr_t start, uint64_t size);
 static bool x86sim_frozen_enabled(void);
@@ -100,6 +102,9 @@ static bool x86sim_frozen_enabled(void);
 // by ftruncate and never shrinks. F_SEAL_WRITE stays off: udmabuf refuses it, and the guest writes these pages.
 #define MFD_ALLOW_SEALING 0x2
 #define F_ADD_SEALS 1033
+#define F_SETLEASE 1024
+#define F_WRLCK 1
+#define F_UNLCK 2
 #define F_SEAL_SEAL 0x0001
 #define F_SEAL_SHRINK 0x0002
 int fcntl(int fd, int cmd, ...);
@@ -116,6 +121,13 @@ static int x86sim_memfd(const char* name, off_t size) {
 	// a seal refused (an old kernel) costs only the udmabuf import
 	fcntl(fd, F_ADD_SEALS, F_SEAL_SHRINK | F_SEAL_SEAL);
 	return fd;
+}
+
+// a read-only descriptor of the same object, an open of its own
+static int x86sim_reopen_readonly(int memfd) {
+	char path[sizeof("/proc/self/fd/2147483647")];
+	snprintf(path, sizeof(path), "/proc/self/fd/%d", memfd);
+	return open(path, LINUX_O_RDONLY | LINUX_O_CLOEXEC);
 }
 
 // x86Sim: every vm_map, for dtape_memory_sweep_tick (a map is unlinked before it is destroyed)
@@ -466,12 +478,13 @@ static bool dtape_entry_still_mapped_in(vm_map_t map, const dtape_memory_region_
 // held for minutes). Every mach_vm_map of a memory entry into the task inserts an entry and waits for that lock, so
 // CoreAnimation's render server stopped in Shmem::decode and frames were late. The mappings are now read once per
 // prune, without the lock held; an entry inserted after they were read is kept until the next prune.
-static void dtape_map_prune_shared_entries(vm_map_t map) {
+// Returns whether an entry went.
+static bool dtape_map_prune_shared_entries(vm_map_t map) {
 	uint64_t now = mach_absolute_time(); // nanoseconds here (_rtc_nanotime_read)
 	dtape_mutex_lock(&map->shared_entry_lock);
 	if (now - map->last_prune_ns < DTAPE_PRUNE_INTERVAL_NS || !map->dtape_task) {
 		dtape_mutex_unlock(&map->shared_entry_lock);
-		return;
+		return false;
 	}
 	map->last_prune_ns = now;
 	uint64_t generation = map->shared_entry_generation;
@@ -510,10 +523,12 @@ static void dtape_map_prune_shared_entries(vm_map_t map) {
 	dtape_mutex_unlock(&map->shared_entry_lock);
 	free(regions);
 
+	bool any = !RB_EMPTY(&dead);
 	RB_FOREACH_SAFE(entry, dtape_map_shared_entry_head, &dead, tmp) {
 		RB_REMOVE(dtape_map_shared_entry_head, &dead, entry);
 		dtape_map_shared_entry_destroy(entry);
 	}
+	return any;
 };
 
 // x86Sim (RAM 13): a map's entries used to be pruned only when that process shared something again, so a process
@@ -522,7 +537,7 @@ static void dtape_map_prune_shared_entries(vm_map_t map) {
 // iosurfaced's IOSurfaces, 14 MB; extensions that had exited their work), on an idle Vision Pro ~20 MB. Every
 // mach_msg ticks this: at most every DTAPE_SWEEP_TICK_NS it prunes the next map of the list of all maps (round
 // robin; a map pruned within DTAPE_PRUNE_INTERVAL_NS is skipped by dtape_map_prune_shared_entries itself), so each
-// map is checked about every (number of processes x tick). A memfd an entry port, another map or an fd still holds
+// map is checked about every (number of processes that share something x tick). A memfd an entry port, another map or an fd still holds
 // keeps its descriptor reference: only the dead entries go, as on XNU, where the pages go with the last mapping.
 #define DTAPE_SWEEP_TICK_NS (200ULL * 1000 * 1000)
 void dtape_memory_sweep_tick(void) {
@@ -532,6 +547,7 @@ void dtape_memory_sweep_tick(void) {
 	if (now - last < DTAPE_SWEEP_TICK_NS || !__atomic_compare_exchange_n(&last_tick, &last, now, false, __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {
 		return;
 	}
+	x86sim_frozen_sweep(now);
 	// x86Sim (#207): the prune can suspend this microthread (on a kernel without PROCMAP_QUERY, the region lookup
 	// reads /proc/<pid>/maps off the call loop), so the list lock is not held across it: dtape_vm_map_create takes it
 	// on the server's main thread, which has no microthread and spins until the lock is free, and the call loop that
@@ -539,8 +555,12 @@ void dtape_memory_sweep_tick(void) {
 	dtape_task_t* task = NULL;
 	dtape_mutex_lock(&all_maps_lock);
 	vm_map_t map = sweep_cursor ? sweep_cursor : all_maps;
+	// one that shares nothing has nothing to prune (without its lock: an entry seen too late is there the next time round)
+	while (map && !__atomic_load_n(&RB_ROOT(&map->shared_entries), __ATOMIC_RELAXED)) {
+		map = map->all_next;
+	}
+	sweep_cursor = map ? map->all_next : NULL;
 	if (map) {
-		sweep_cursor = map->all_next;
 		// a task whose last reference is gone is being destroyed: its map leaves the list in a moment
 		if (map->dtape_task && os_ref_retain_try(&map->dtape_task->xnu_task.ref_count)) {
 			task = map->dtape_task;
@@ -548,7 +568,11 @@ void dtape_memory_sweep_tick(void) {
 	}
 	dtape_mutex_unlock(&all_maps_lock);
 	if (task) {
-		dtape_map_prune_shared_entries(map);
+		// what one process unmapped, others that had it too mostly unmapped as well (a window's buffers are in the app,
+		// the render server, the GPU's process and iosurfaced, and the memory goes with the last entry): the next one at once
+		if (dtape_map_prune_shared_entries(map)) {
+			__atomic_store_n(&last_tick, 0, __ATOMIC_RELAXED);
+		}
 		dtape_task_release_borrowed(task);
 	}
 };
@@ -1790,7 +1814,8 @@ int dtape_memfd_for_region(uint64_t address, uint64_t size, int* out_fd, uint64_
 // entry per send) used to write a private copy into each receiver. Instead the bytes go into a frozen memfd that nobody
 // ever maps shared or writes, and the receiver maps it MAP_PRIVATE: same snapshot semantics (its own writes stay
 // private), but receivers of the same contents share the pages. Snapshots are found by size + a sampled fingerprint and
-// verified with a full memcmp; the last 8 are kept. Returns a dup'd fd of the snapshot, or -1 (then: copy as before).
+// verified with a full memcmp, and kept while they are mapped (x86sim_frozen_sweep). Room for many: with 8, other copies pushed
+// lsd's store out while it was mapped, and four groups of processes each had their own copy of the same bytes, 23 MB too much.
 static bool x86sim_frozen_enabled(void) {
 	static int enabled = -1;
 	if (enabled < 0) {
@@ -1799,7 +1824,29 @@ static bool x86sim_frozen_enabled(void) {
 	}
 	return enabled;
 };
-// A dup'd fd of a frozen memfd holding these `size` bytes (an existing one with the same contents, or a new one), or -1.
+static uint64_t x86sim_frozen_now(void) {
+	static uint64_t last; // no two uses at the same time: x86sim_frozen_match goes by their order
+	uint64_t now = mach_absolute_time();
+	return last = now > last ? now : last + 1;
+}
+// Kept snapshots that nobody maps any more and nobody asked for lately go: lsd's store changes some ten times in a phone's
+// boot, and the 7 old versions, 58 MB, stayed for good. The kept descriptor and the ones handed out are opens of their
+// own, which the kernel counts: it grants a write lease only to a file's single open, and a mapping holds the open it
+// was made from. (Closing ends the lease.) Where the kernel grants none even for a file that only we have open, the last 8 stay.
+#define X86SIM_FROZEN_KEEP_NS (10ULL * 1000 * 1000 * 1000)
+static void x86sim_frozen_sweep(uint64_t now) {
+	if (!dtape_mutex_try_lock(&frozen_lock)) {
+		return; // one is being compared or made: at the next tick
+	}
+	for (int i = 0; i < x86sim_frozen_slots; i++) {
+		if (x86sim_frozen[i].used && now > x86sim_frozen[i].used + X86SIM_FROZEN_KEEP_NS && fcntl(x86sim_frozen[i].fd, F_SETLEASE, F_WRLCK) == 0) {
+			close(x86sim_frozen[i].fd);
+			x86sim_frozen[i].used = 0;
+		}
+	}
+	dtape_mutex_unlock(&frozen_lock);
+};
+// A new descriptor of a frozen memfd holding these `size` bytes (an existing one with the same contents, or a new one), or -1.
 static int x86sim_frozen_fd(const uint8_t* src, uint64_t size) {
 	uint64_t fp = size * 0x9e3779b97f4a7c15ull;
 	for (uint64_t k = 0; k < 256; k++) {
@@ -1810,7 +1857,7 @@ static int x86sim_frozen_fd(const uint8_t* src, uint64_t size) {
 	int result = -1;
 	dtape_mutex_lock(&frozen_lock);
 	int victim = 0;
-	for (int i = 0; i < 8 && result < 0; i++) {
+	for (int i = 0; i < x86sim_frozen_slots && result < 0; i++) {
 		if (x86sim_frozen[i].used < x86sim_frozen[victim].used) {
 			victim = i;
 		}
@@ -1820,8 +1867,8 @@ static int x86sim_frozen_fd(const uint8_t* src, uint64_t size) {
 		const void* snap = mmap(NULL, size, PROT_READ, MAP_SHARED, x86sim_frozen[i].fd, 0);
 		if (snap != MAP_FAILED) {
 			if (memcmp(snap, src, size) == 0) {
-				x86sim_frozen[i].used = ++x86sim_frozen_clock;
-				result = dup(x86sim_frozen[i].fd);
+				x86sim_frozen[i].used = x86sim_frozen_now();
+				result = x86sim_reopen_readonly(x86sim_frozen[i].fd);
 			}
 			munmap((void*)snap, size);
 		}
@@ -1836,22 +1883,30 @@ static int x86sim_frozen_fd(const uint8_t* src, uint64_t size) {
 		if (dst != MAP_FAILED) {
 			memcpy(dst, src, size);
 			munmap(dst, rounded);
-			if (x86sim_frozen[victim].used) {
-				close(x86sim_frozen[victim].fd);
+			int kept = x86sim_reopen_readonly(fd);
+			if (kept >= 0) {
+				if (!x86sim_frozen_slots) {
+					x86sim_frozen_slots = fcntl(kept, F_SETLEASE, F_WRLCK) == 0 ? X86SIM_FROZEN_MAX : 8;
+					fcntl(kept, F_SETLEASE, F_UNLCK);
+				}
+				if (x86sim_frozen[victim].used) {
+					close(x86sim_frozen[victim].fd);
+				}
+				x86sim_frozen[victim].fd = kept;
+				x86sim_frozen[victim].size = size;
+				x86sim_frozen[victim].fp = fp;
+				x86sim_frozen[victim].used = x86sim_frozen_now();
+				result = x86sim_reopen_readonly(kept);
 			}
-			x86sim_frozen[victim].fd = fd;
-			x86sim_frozen[victim].size = size;
-			x86sim_frozen[victim].fp = fp;
-			x86sim_frozen[victim].used = ++x86sim_frozen_clock;
-			result = dup(fd);
-		} else if (fd >= 0) {
+		}
+		if (fd >= 0) {
 			close(fd);
 		}
 	}
 	dtape_mutex_unlock(&frozen_lock);
 	return result;
 };
-// A dup'd fd of the kept snapshot that holds the same bytes as [start, start + size) of the task, or -1. lsd sends its store
+// A new descriptor of the kept snapshot that holds the same bytes as [start, start + size) of the task, or -1. lsd sends its store
 // ~40 times in a phone's boot, mostly unchanged: comparing it in pieces takes a third of the time of copying it whole into
 // new memory (a page fault per page) to find the same snapshot. The last one used is tried first.
 static int x86sim_frozen_match(vm_map_t map, uintptr_t start, uint64_t size) {
@@ -1859,7 +1914,7 @@ static int x86sim_frozen_match(vm_map_t map, uintptr_t start, uint64_t size) {
 	dtape_mutex_lock(&frozen_lock);
 	for (uint64_t before = UINT64_MAX; result < 0;) {
 		int at = -1;
-		for (int i = 0; i < 8; i++) {
+		for (int i = 0; i < x86sim_frozen_slots; i++) {
 			if (x86sim_frozen[i].used && x86sim_frozen[i].size == size && x86sim_frozen[i].used < before &&
 				(at < 0 || x86sim_frozen[i].used > x86sim_frozen[at].used)) {
 				at = i;
@@ -1870,8 +1925,8 @@ static int x86sim_frozen_match(vm_map_t map, uintptr_t start, uint64_t size) {
 		}
 		before = x86sim_frozen[at].used;
 		if (dtape_region_matches_memfd(map, start, size, x86sim_frozen[at].fd, 0)) {
-			x86sim_frozen[at].used = ++x86sim_frozen_clock;
-			result = dup(x86sim_frozen[at].fd);
+			x86sim_frozen[at].used = x86sim_frozen_now();
+			result = x86sim_reopen_readonly(x86sim_frozen[at].fd);
 		}
 	}
 	dtape_mutex_unlock(&frozen_lock);
@@ -1908,9 +1963,7 @@ static kern_return_t x86sim_vm_map_external(vm_map_t target_map, mach_vm_offset_
 // descriptor of the same object: a shared Linux mapping of a writable fd lets mprotect add write access later.
 static uintptr_t dtape_task_map_memfd(vm_map_t map, int memfd, uint64_t page_count, int prot, uintptr_t address, uint64_t page_offset, dtape_memory_flags_t flags) {
 	if (flags & dtape_memory_flag_readonly_backing) {
-		char path[sizeof("/proc/self/fd/2147483647")];
-		snprintf(path, sizeof(path), "/proc/self/fd/%d", memfd);
-		int fd = open(path, LINUX_O_RDONLY | LINUX_O_CLOEXEC);
+		int fd = x86sim_reopen_readonly(memfd);
 		if (fd < 0)
 			return 0;
 		uintptr_t mapped = dtape_hooks->task_map_file(map->dtape_task->context, fd, page_count, prot,
